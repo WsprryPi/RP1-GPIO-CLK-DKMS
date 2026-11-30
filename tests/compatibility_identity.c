@@ -21,7 +21,8 @@ int main(void)
 	CHECK(strcmp(rp1_gpclk_compatibility_id(RP1_GPCLK_ROUTE_GPIO4),
 		rp1_gpclk_compatibility_id(RP1_GPCLK_ROUTE_GPIO20)));
 	CHECK(!rp1_gpclk_compatibility_allowed(RP1_GPCLK_ROUTE_GPIO4,
-		RP1_GPCLK_COMPATIBILITY_ARCH, "1.1.1", true));
+		RP1_GPCLK_COMPATIBILITY_ARCH,
+		RP1_GPCLK_COMPATIBILITY_VERSION "-mismatch", true));
 	CHECK(!rp1_gpclk_compatibility_allowed(RP1_GPCLK_ROUTE_GPIO4,
 		RP1_GPCLK_COMPATIBILITY_ARCH, version, false));
 	CHECK(!rp1_gpclk_compatibility_allowed(RP1_GPCLK_ROUTE_GPIO4,
