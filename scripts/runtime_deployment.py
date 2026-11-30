@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tempfile
 from version_identity import DEBIAN
 import package_preflight
@@ -247,14 +248,23 @@ class Files:
             from runtime_activation import validate_journal
             activation = admin.strict_json(admin.read_regular(
                 admin.STATE / 'activation.json', MAX_JOURNAL_BYTES))
-            validate_journal(activation)
-            if activation['phase'] == 'recovered-inhibited':
-                if admin.read_regular(application.unit_file(application.DROPIN)) != application.INHIBIT:
-                    raise ValueError('recovered activation inhibition is absent')
-                return activation['plan']['application']
         except FileNotFoundError:
-            pass
+            return application.neutral_capture()
+        validate_journal(activation)
+        if activation['phase'] == 'recovered-inhibited':
+            if admin.read_regular(application.unit_file(application.DROPIN)) != application.INHIBIT:
+                raise ValueError('recovered activation inhibition is absent')
+            retained = activation['plan']['application']
+            current = application.neutral_capture()
+            application.verify_neutral_intent(retained, current)
+            if current['wasActive']:
+                raise ValueError('recovered application is active behind inhibition')
+            return retained
         return application.neutral_capture()
+
+    def verify_restoration(self, expected):
+        import runtime_application as application
+        application.verify_neutral_intent(expected, application.neutral_capture())
 
     def verify_application(self, expected):
         if self.application_state() != expected:
@@ -502,12 +512,22 @@ def apply(files, value, approved, recover=False, retain_barrier=False):
         files.write(pending, None)
 
 
-def remove(files, value, approved):
+def remove(files, value, approved, *, restoration=None):
     if plan_hash(value) != approved or removal_plan(files) != value:
         raise ValueError('reviewed deployment removal plan changed before mutation')
+    if restoration is None:
+        restoration = value['application']
+    files.verify_restoration(restoration)
     files.preflight_removal()
     apply(files, value, approved, recover=True, retain_barrier=True)
-    files.restore_application(value['application'])
+    try:
+        files.restore_application(restoration)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        try:
+            files.quiesce()
+        except (OSError, ValueError, subprocess.SubprocessError) as inhibition_error:
+            raise ValueError(f'{error}; inhibition failure: {inhibition_error}') from error
+        raise
     files.write(str(admin.STATE / 'deployment-pending.json'), None)
 
 

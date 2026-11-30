@@ -26,9 +26,9 @@ def captured(active=True, masked=False):
             'ActiveState': 'active' if active else 'inactive',
             'UnitFileState': 'masked' if masked else 'enabled',
             'MainPID': '42' if active else '0'},
-        'companion': {'contract': 'wsprrypi-route-application-v1',
+        'companion': {'contract': 'wsprrypi-route-application-v1', 'backend': 'rp1-gpclk',
             'route': 'gpio4', 'transmit': False,
-            'config': '/usr/local/etc/wsprrypi.ini'}}
+            'config': '/var/lib/wsprrypi/application-state/generation-1/configuration'}}
 
 
 class System:
@@ -647,6 +647,70 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unsupported activation service'):
                 system.service('foreign.service')
         command.assert_not_called()
+
+    def test_activation_reports_initial_and_inhibition_error(self):
+        system = System()
+        plan = activation.activation_plan(system)
+        system.fail = 'restore'
+        with patch.object(system, 'inhibit_application', side_effect=ValueError('stop failed')):
+            with self.assertRaisesRegex(ValueError, 'restore failed; inhibition failure: stop failed'):
+                activation.ensure(system, plan, activation.plan_digest(plan), lock)
+        self.assertEqual(system.journal['error'], 'restore failed; inhibition failure: stop failed')
+
+    def test_initial_and_recovered_plans_refuse_changed_live_intent_before_effects(self):
+        for recovered in (False, True):
+            for change in ({'backend': 'gpio'}, {'route': 'gpio20'}, {'config': 'changed'}, {'transmit': True}):
+                system = System()
+                if recovered:
+                    system.fail = 'manager'
+                    plan = activation.activation_plan(system)
+                    with self.assertRaises(ValueError):
+                        activation.ensure(system, plan, activation.plan_digest(plan), lock)
+                    recovery = activation.recovery_plan(system)
+                    activation.ensure_recovery(system, recovery, activation.plan_digest(recovery), lock)
+                reviewed = activation.activation_plan(system)
+                before = copy.deepcopy((system.journal, system.events))
+                system.app['companion'].update(change)
+                with self.subTest(recovered=recovered, change=change), self.assertRaises(ValueError):
+                    activation.ensure(system, reviewed, activation.plan_digest(reviewed), lock)
+                self.assertEqual((system.journal, system.events), before)
+
+    def test_recovered_deployment_reads_live_intent_and_never_replaces_missing_inhibitor(self):
+        system = System()
+        reviewed = activation.activation_plan(system)
+        system.fail = 'manager'
+        with self.assertRaises(ValueError):
+            activation.ensure(system, reviewed, activation.plan_digest(reviewed), lock)
+        recovery = activation.recovery_plan(system)
+        activation.ensure_recovery(system, recovery, activation.plan_digest(recovery), lock)
+        retained = system.journal['plan']['application']
+        original = activation.canonical(system.journal)
+        def read(path, *unused):
+            if Path(path).name == 'activation.json':
+                return original
+            self.assertEqual(Path(path).name, activation.application.DROPIN)
+            return activation.application.INHIBIT
+        with patch.object(admin, 'read_regular', side_effect=read), \
+             patch.object(activation.application, 'neutral_capture', side_effect=system.capture_application):
+            self.assertEqual(deployment.Files().application_state(), retained)
+            system.app['companion']['backend'] = 'si5351'
+            with self.assertRaisesRegex(ValueError, 'intent changed'):
+                deployment.Files().application_state()
+        with patch.object(admin, 'read_regular', side_effect=[original, FileNotFoundError()]):
+            with self.assertRaises(FileNotFoundError):
+                deployment.Files().application_state()
+        self.assertEqual(activation.canonical(system.journal), original)
+
+    def test_terminal_outcome_must_match_saved_companion_even_with_stable_service(self):
+        system = System()
+        plan = activation.activation_plan(system)
+        activation.ensure(system, plan, activation.plan_digest(plan), lock)
+        for change in ({'backend': 'gpio'}, {'config': 'other'}, {'transmit': 0}):
+            with self.subTest(change=change):
+                record = copy.deepcopy(system.journal)
+                record['application']['companion'].update(change)
+                with self.assertRaises(ValueError):
+                    activation.validate_journal(record)
 
     def test_plan_and_successful_neutral_activation(self):
         system = System()

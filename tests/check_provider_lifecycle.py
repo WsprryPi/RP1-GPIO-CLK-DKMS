@@ -2140,6 +2140,34 @@ class PassiveReleasePreparationTests(RunnerFixtures, unittest.TestCase):
         self.assertEqual(runner.passthrough_calls, [])
         self.assertTrue(self.verify())
 
+    def test_interrupted_passive_deployment_retires_only_an_idle_empty_lock(self):
+        directory = self.root / 'var/lib/rp1-gpclk-dkms/runtime-admin'
+        directory.mkdir(mode=0o700, parents=True)
+        lock = directory / 'lock'
+        lock.touch(mode=0o600)
+        def retire():
+            MOD.retire_idle_deployment_lock(self.record, self.owned, self.record.stat(),
+                                            self.root, self.runner(self.responses))
+        with lock.open() as busy:
+            MOD.fcntl.flock(busy, MOD.fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                retire()
+            self.assertTrue(lock.exists())
+        journal = directory / 'activation.json'
+        journal.write_bytes(b'preserve')
+        retire()
+        self.assertEqual(journal.read_bytes(), b'preserve')
+        self.assertTrue(lock.exists())
+        journal.unlink()
+        lock.write_bytes(b'foreign')
+        with self.assertRaisesRegex(MOD.ContractError, 'untrusted deployment lock'):
+            retire()
+        self.assertEqual(lock.read_bytes(), b'foreign')
+        lock.write_bytes(b'')
+        retire()
+        self.assertFalse(directory.exists())
+        self.assertTrue(self.verify())
+
     def test_changed_passive_unit_is_refused(self):
         (self.root/'usr/lib/systemd/system/rp1-gpclk-route-manager.socket').write_bytes(b'changed')
         with self.assertRaisesRegex(MOD.ContractError, 'passive package unit differs'): self.verify()

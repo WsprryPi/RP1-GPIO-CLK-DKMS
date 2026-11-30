@@ -92,7 +92,7 @@ def main():
         # application/service boundary. Only the listed service operations work.
         companion = Path('/usr/local/lib/wsprrypi/route_application.py')
         companion.parent.mkdir(parents=True, exist_ok=True)
-        companion.write_text('import json\nprint(json.dumps({"contract":"wsprrypi-route-application-v1","route":"gpio4","transmit":False,"config":"/usr/local/etc/wsprrypi.ini"}))\n')
+        companion.write_text('import json\nprint(json.dumps({"contract":"wsprrypi-route-application-v1","backend":"rp1-gpclk","route":"gpio4","transmit":False,"config":"/usr/local/etc/wsprrypi.ini"}))\n')
         companion.chmod(0o755)
         systemctl = Path('/usr/bin/systemctl')
         systemctl.write_text('''#!/usr/bin/python3

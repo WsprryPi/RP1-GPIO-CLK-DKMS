@@ -23,15 +23,11 @@ in `application.json` before stopping anything. A workflow lock excludes other
 mutating manager requests throughout restoration. The existing controller lock
 is released before starting WsprryPi so startup queries can acquire it.
 
-Filesystem deployment also captures the pre-inhibition service state and exact
-companion observation in its reviewed deployment plan. The neutral
-activation transaction reuses the same owned inhibitor, service observation,
-companion validation and administrator-mask rules. It never calls the
-route-specific configuration operation, creates an idle-route token or invents
-GPIO4/GPIO20. Neutral restoration is admitted only when `Operation.Transmit` was
-already false. A previously active service is started and must be active with a
-nonzero PID; a stopped service remains stopped, and an administrator mask remains
-masked. The companion is rechecked and must still report `transmit=false`.
+Filesystem deployment captures the service state and the WsprryPi companion’s backend, saved route, transmit setting, and configuration identity. Neutral activation requires literal boolean `false` for transmission. The `rp1-gpclk` backend requires `gpio4` or `gpio20`. The `gpio` and `si5351` backends may also report a null route. Only WsprryPi interprets the configuration identity. The provider compares the complete string, bounded to 4096 UTF-8 bytes. The provider establishes hardware readiness separately.
+
+Before releasing its inhibitor, the provider reobserves the companion and administrator mask and checks them against the captured intent. A service that was active must restart with a positive PID. A stopped service stays stopped, and an administrator mask stays in place. The same intent must still hold after restoration. Activation and inverse deployment retain recovery evidence and re-establish owned inhibition on restoration failure.
+
+Historical four-field captures with the original INI identity remain readable. A missing backend cannot authorize restarting a service or releasing its inhibitor. An in-flight legacy transaction remains inhibited and requires a fresh review with explicit backend and attributable service intent. For inactive previous-kernel removal, the existing update plan can bind a fresh capture when no inverse is pending, the service is outside workflow inhibition, and every previously recorded intent field agrees. Review and execution preserve the original deployment digest.
 
 The route-specific `application-ready` acknowledgement is intentionally not
 forged for neutral activation: there is no consumer or selected route to
