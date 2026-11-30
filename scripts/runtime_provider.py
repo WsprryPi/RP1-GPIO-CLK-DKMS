@@ -233,6 +233,7 @@ class Host:
             if (deployment.plan_hash(value) != approved or
                     deployment.removal_plan(self.files) != value):
                 raise ValueError('reviewed deployment removal plan changed before mutation')
+            self.files.verify_restoration(value['application'])
             system = activation.Linux()
             journal = system.read_record(activation.JOURNAL)
             transactions = None
@@ -393,8 +394,18 @@ class Host:
         system = activation.PreviousKernelRetirement()
         capture = system.capture_application()
         import runtime_application
-        runtime_application.validate_neutral_capture(capture)
+        runtime_application.validate_neutral_capture(capture, require_backend=True)
         pending = deployment.existing_deployment_state(files)
+        original = retained['application']
+        if 'backend' not in original['companion']:
+            if (pending is not None or system.inhibitor() or
+                    original['wasActive'] != capture['wasActive'] or
+                    original['administratorMasked'] != capture['administratorMasked'] or
+                    original['companion'] != {key: capture['companion'][key]
+                                              for key in original['companion']}):
+                raise ValueError('previous-kernel legacy restoration intent is unproven')
+        else:
+            runtime_application.verify_neutral_intent(original, capture)
         journal = system.read_record(activation.JOURNAL)
         if journal is not None:
             if pending is not None:
@@ -420,7 +431,10 @@ class Host:
             if action != 'remove-previous-kernel-deployment' or current != reviewed:
                 raise ValueError('previous-kernel removal changed since review')
             files = deployment.PreviousKernelRemovalFiles()
-            deployment.remove(files, retained, deployment.plan_hash(retained))
+            restoration = retained['application']
+            if 'backend' not in restoration['companion']:
+                restoration = current['application']
+            deployment.remove(files, retained, deployment.plan_hash(retained), restoration=restoration)
         files.prune_removed_directories()
 
     def update_absent(self):

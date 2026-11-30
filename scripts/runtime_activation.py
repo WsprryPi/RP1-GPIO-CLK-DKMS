@@ -108,6 +108,16 @@ def validate_journal(value):
         raise ValueError('neutral activation application evidence')
     if value['error'] is not None and not isinstance(value['error'], str):
         raise ValueError('neutral activation error evidence')
+    if value['phase'] == 'complete-neutral':
+        capture = value['plan']['application']
+        outcome = value['application']
+        phase = ('restored' if capture['wasActive'] else
+                 'administrator-masked' if capture['administratorMasked'] else 'stopped')
+        if (not isinstance(outcome, dict) or outcome.get('phase') != phase or
+                outcome.get('companion') != capture['companion']):
+            raise ValueError('completed neutral restoration differs from captured intent')
+        application.validate_neutral_capture(dict(capture, service=outcome.get('service'),
+                                                 companion=outcome['companion']))
     return value
 
 
@@ -614,13 +624,8 @@ def revalidate_reboot_preparation(system, expected=None):
         raise ValueError('reboot preparation changed from exact inactive state')
     plan = record['plan']
     capture = system.capture_application()
-    application.validate_neutral_capture(capture)
-    if (capture['administratorMasked'] != plan['application']['administratorMasked'] or
-            capture['companion'] != plan['application']['companion'] or
-            ((not observed['inhibited'] or capture['wasActive']) and
-             capture != plan['application']) or
-            (observed['inhibited'] and capture['wasActive'] and
-             not plan['application']['wasActive'])):
+    application.verify_neutral_intent(plan['application'], capture)
+    if (not observed['inhibited'] or capture['wasActive']) and capture != plan['application']:
         raise ValueError('current application intent changed during reboot preparation')
     evidence = plan['rebootEvidence']
     idle = system.retirement_idle(evidence['transactions']['application.json'])
@@ -898,10 +903,12 @@ def activation_plan(system):
     else:
         context = 'initial'
     activation_application = observed['application'] if journal is None else journal['plan']['application']
+    if context in ('initial', 'recovered'):
+        application.verify_neutral_intent(activation_application, system.capture_application())
     if post_reboot:
         # Historical service/transmission intent never authorizes this boot.
         activation_application = system.capture_application()
-        application.validate_neutral_capture(activation_application)
+        application.validate_neutral_capture(activation_application, require_backend=True)
     result = {'version': 1, 'operation': 'neutral-activation',
         'bindingSha256': observed['bindingSha256'],
         'artifactSetSha256': observed['artifactSetSha256'],
@@ -1006,7 +1013,8 @@ def ensure(system, reviewed, approved, lock=deployment.mutation_lock):
         with lock():
             current_record = system.read_record(JOURNAL)
             validate_journal(current_record)
-            if current_record['requestId'] != record['requestId'] or current_record['phase'] != 'manager-query-intent':
+            if (current_record['requestId'] != record['requestId'] or current_record['plan'] != reviewed or
+                    current_record['phase'] != 'manager-query-intent'):
                 raise ValueError('activation journal changed during manager query')
             observed = observe(system)
             if (observed['bindingSha256'] != reviewed['bindingSha256'] or
@@ -1031,6 +1039,7 @@ def ensure(system, reviewed, approved, lock=deployment.mutation_lock):
             _save(system, record, 'complete-neutral', application=outcome)
             return {'status': 'activated-neutral', 'journal': record}
     except BaseException as error:
+        failure = error
         if record is not None:
             try:
                 with lock():
@@ -1041,10 +1050,12 @@ def ensure(system, reviewed, approved, lock=deployment.mutation_lock):
                     try:
                         system.inhibit_application()
                     except BaseException as inhibition_error:
-                        error = ValueError(str(error) + '; inhibition failure: ' + str(inhibition_error))
-                    _save(system, record, 'activation-failed', error=str(error))
+                        failure = ValueError(f'{error}; inhibition failure: {inhibition_error}')
+                    _save(system, record, 'activation-failed', error=str(failure))
             except BaseException:
                 pass
+        if failure is not error:
+            raise failure from error
         raise
 
 

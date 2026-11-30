@@ -489,7 +489,7 @@ class Tests(unittest.TestCase):
     def test_real_host_retires_exact_recovered_activation_before_removal(self):
         journal = {'version': 1, 'phase': 'recovered-inhibited'}
         activation_path = str(provider.activation.JOURNAL)
-        value = {'version': 1, 'files': {activation_path: {
+        value = {'version': 1, 'application': {}, 'files': {activation_path: {
             'before': None, 'after': None}}}
         digest = provider.deployment.plan_hash(value)
         events = []
@@ -499,7 +499,8 @@ class Tests(unittest.TestCase):
             retire_journal=lambda current: events.append(('retire', current)),
             retire_transactions=lambda current: events.append(
                 ('retire-transactions', current)))
-        files = SimpleNamespace(prune_removed_directories=lambda: events.append(('prune', None)))
+        files = SimpleNamespace(verify_restoration=lambda record: events.append(('verify', record)),
+            prune_removed_directories=lambda: events.append(('prune', None)))
         host = provider.Host.__new__(provider.Host)
         host.files = files
         with patch.object(provider.deployment, 'mutation_lock',
@@ -515,12 +516,12 @@ class Tests(unittest.TestCase):
             self.assertEqual(host.deployment_remove(value, digest),
                              {'status': 'removed-exact-deployment'})
         self.assertEqual([event[0] for event in events],
-                         ['archive', 'retire', 'remove', 'prune'])
+                         ['verify', 'archive', 'retire', 'remove', 'prune'])
 
     def test_real_host_retires_orphaned_exact_route_journals_before_removal(self):
         transactions = {name: {'name': name}
                         for name in provider.activation.RETIREMENT_TRANSACTIONS}
-        value = {'version': 1, 'files': {}}
+        value = {'version': 1, 'application': {}, 'files': {}}
         digest = provider.deployment.plan_hash(value)
         events = []
         system = SimpleNamespace(
@@ -529,6 +530,7 @@ class Tests(unittest.TestCase):
                 ('retire-transactions', current)))
         host = provider.Host.__new__(provider.Host)
         host.files = SimpleNamespace(
+            verify_restoration=lambda record: events.append(('verify', record)),
             read=lambda path: None,
             prune_removed_directories=lambda: events.append(('prune', None)))
         with patch.object(provider.deployment, 'mutation_lock',
@@ -542,6 +544,7 @@ class Tests(unittest.TestCase):
             self.assertEqual(host.deployment_remove(value, digest),
                              {'status': 'removed-exact-deployment'})
         self.assertEqual(events, [
+            ('verify', {}),
             ('retire-transactions', transactions),
             ('remove', None), ('prune', None),
         ])

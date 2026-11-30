@@ -55,6 +55,8 @@ DKMS instance, or its inactive overlays. Source-development has no such package
 baseline. The bundle includes the checksummed package-inventory helper needed
 to verify this distinction even during inverse deployment.
 
+An interrupted first deployment can leave only the private runtime directory and an empty deployment lock before a journal is written. During an owned package update, the installer can retire that directory after verifying the complete passive predecessor package, inactive services, unchanged ownership receipt, and exclusive access to the exact lock inode. It also accepts the empty directory left by interruption after lock removal. Runtime journals remain subject to their owning recovery protocol.
+
 ## Response contract
 
 All successful responses identify the current integer `schemaVersion`,

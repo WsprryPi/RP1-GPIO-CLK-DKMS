@@ -39,14 +39,12 @@ def neutral_capture():
     if masked and observed['ActiveState'] == 'active':
         raise ValueError('active administrator-masked service cannot be restored automatically')
     companion = helper('inspect-stopped' if masked else 'inspect')
-    if companion.get('transmit') is not False:
-        raise ValueError('neutral deployment requires Operation.Transmit=false')
-    return {'version': 1, 'wasActive': observed['ActiveState'] == 'active',
-            'administratorMasked': masked,
-            'service': observed, 'companion': companion}
+    record = {'version': 1, 'wasActive': observed['ActiveState'] == 'active',
+              'administratorMasked': masked, 'service': observed, 'companion': companion}
+    return validate_neutral_capture(record, require_backend=True)
 
 
-def validate_neutral_capture(record):
+def validate_neutral_capture(record, *, require_backend=False):
     required = {'version', 'wasActive', 'administratorMasked', 'service', 'companion'}
     if (not isinstance(record, dict) or set(record) != required or
             type(record.get('version')) is not int or record['version'] != 1 or
@@ -54,19 +52,39 @@ def validate_neutral_capture(record):
             type(record.get('administratorMasked')) is not bool or
             not isinstance(record.get('service'), dict) or
             set(record['service']) != {'LoadState', 'ActiveState', 'UnitFileState', 'MainPID'} or
-            not isinstance(record.get('companion'), dict) or
-            set(record['companion']) != {'contract', 'route', 'transmit', 'config'} or
-            record['companion'].get('contract') != 'wsprrypi-route-application-v1' or
-            record['companion'].get('route') not in ('gpio4', 'gpio20') or
-            record['companion'].get('config') != '/usr/local/etc/wsprrypi.ini' or
-            record['companion'].get('transmit') is not False):
+            not isinstance(record.get('companion'), dict)):
         raise ValueError('invalid neutral application capture')
+    companion = record['companion']
+    fields = {'contract', 'route', 'transmit', 'config'}
+    routes = ('gpio4', 'gpio20')
+    if (companion.get('contract') != 'wsprrypi-route-application-v1' or
+            companion.get('transmit') is not False):
+        raise ValueError('invalid neutral application intent')
+    if set(companion) == fields:
+        if companion['route'] not in routes or companion['config'] != '/usr/local/etc/wsprrypi.ini':
+            raise ValueError('invalid legacy neutral application capture')
+        if require_backend:
+            raise ValueError('legacy capture lacks backend; a fresh reviewed application intent is required')
+    else:
+        backend = companion.get('backend')
+        allowed_routes = routes if backend == 'rp1-gpclk' else (*routes, None)
+        config = companion.get('config')
+        if (set(companion) != fields | {'backend'} or
+                backend not in ('rp1-gpclk', 'gpio', 'si5351') or
+                companion['route'] not in allowed_routes or
+                not isinstance(config, str) or not config.strip() or
+                len(config.encode('utf-8')) > 4096 or
+                re.search(r'[\x00-\x1f\x7f-\x9f]', config)):
+            raise ValueError('invalid neutral application companion')
     service = record['service']
     masked = service['LoadState'] == 'masked' or service['UnitFileState'] in (
         'masked', 'masked-runtime')
     if (service['LoadState'] not in ('loaded', 'masked') or
             service['ActiveState'] not in ('active', 'inactive', 'failed') or
-            not isinstance(service['MainPID'], str) or not service['MainPID'].isdigit() or
+            not isinstance(service['UnitFileState'], str) or
+            not isinstance(service['MainPID'], str) or
+            not re.fullmatch(r'0|[1-9][0-9]*', service['MainPID']) or
+            (masked and record['wasActive']) or
             record['wasActive'] != (service['ActiveState'] == 'active') or
             record['administratorMasked'] != masked or
             (record['wasActive'] and service['MainPID'] == '0') or
@@ -75,35 +93,31 @@ def validate_neutral_capture(record):
     return record
 
 
-def neutral_restore(record):
-    """Release only the owned inhibitor and restore the captured service intent."""
-    validate_neutral_capture(record)
-    current = neutral_capture()
+def verify_neutral_intent(record, current):
+    """Compare live intent while allowing an originally active service to be inhibited."""
+    validate_neutral_capture(record, require_backend=True)
+    validate_neutral_capture(current, require_backend=True)
     if (current['administratorMasked'] != record['administratorMasked'] or
             current['companion'] != record['companion'] or
             (current['wasActive'] and not record['wasActive'])):
         raise ValueError('application intent changed before neutral restoration')
+
+
+def neutral_restore(record):
+    """Release only the owned inhibitor and restore the captured service intent."""
+    verify_neutral_intent(record, neutral_capture())
     remove_owned(unit_file(DROPIN), INHIBIT)
     admin.run(('/usr/bin/systemctl', 'daemon-reload'))
     if record['wasActive']:
+        verify_neutral_intent(record, neutral_capture())
         admin.run(('/usr/bin/systemctl', 'start', 'wsprrypi.service'))
-    observed = service()
-    masked = observed['LoadState'] == 'masked' or observed['UnitFileState'] in (
-        'masked', 'masked-runtime')
-    if masked != record['administratorMasked']:
-        raise ValueError('administrator service mask changed during neutral restoration')
-    if record['wasActive']:
-        if observed['ActiveState'] != 'active' or observed['MainPID'] == '0':
-            raise ValueError('previously active application did not restart')
-        phase = 'restored'
-    else:
-        if observed['ActiveState'] not in ('inactive', 'failed'):
-            raise ValueError('previously stopped application unexpectedly started')
-        phase = 'administrator-masked' if record['administratorMasked'] else 'stopped'
-    companion = helper('inspect-stopped' if masked else 'inspect')
-    if companion.get('transmit') is not False:
-        raise ValueError('application is not neutral after restoration')
-    return {'phase': phase, 'service': observed, 'companion': companion}
+    restored = neutral_capture()
+    verify_neutral_intent(record, restored)
+    if record['wasActive'] != restored['wasActive']:
+        raise ValueError('previously active application did not restart')
+    phase = ('restored' if restored['wasActive'] else
+             'administrator-masked' if restored['administratorMasked'] else 'stopped')
+    return {'phase': phase, 'service': restored['service'], 'companion': restored['companion']}
 
 
 def neutral_inhibit():
@@ -219,8 +233,9 @@ def remove_idle(record):
 def service():
     text = admin.run(('/usr/bin/systemctl', 'show', 'wsprrypi.service',
         '--property=LoadState,ActiveState,UnitFileState,MainPID'))
-    result = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
-    if set(result) != {'LoadState', 'ActiveState', 'UnitFileState', 'MainPID'}:
+    lines = text.splitlines()
+    result = dict(line.split('=', 1) for line in lines if '=' in line)
+    if len(lines) != len(result) or set(result) != {'LoadState', 'ActiveState', 'UnitFileState', 'MainPID'}:
         raise ValueError('incomplete service observation')
     return result
 
@@ -229,7 +244,7 @@ def helper(*args):
     admin.safe_directory(HELPER.parent)
     admin.read_regular(HELPER)
     value = admin.strict_json(admin.run(('/usr/bin/python3', str(HELPER), *args)))
-    if value.get('contract') != 'wsprrypi-route-application-v1':
+    if not isinstance(value, dict) or value.get('contract') != 'wsprrypi-route-application-v1':
         raise ValueError('application companion contract mismatch')
     return value
 

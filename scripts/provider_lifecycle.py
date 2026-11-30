@@ -1420,9 +1420,13 @@ def verify_installed_release(
     runner: Runner,
     *,
     allow_owned_runtime: bool = False,
+    idle_deployment_dir: pathlib.Path | None = None,
 ) -> None:
     inventory = release_runtime_inventory(existing_inventory(root, runner), root, manifest)
-    if not allow_owned_runtime:
+    if idle_deployment_dir is not None:
+        require(inventory["runtimeResidue"] == [str(idle_deployment_dir)],
+                "passive deployment directory is no longer the sole runtime residue")
+    elif not allow_owned_runtime:
         require_no_runtime_residue(inventory, "release verification")
     require(inventory["packageVersion"] == manifest["debianVersion"], "installed Debian package version differs from plan")
     require(not inventory["activeModule"]
@@ -2020,7 +2024,8 @@ def validate_recorded_module_artifacts(value: Any) -> list[dict[str, str]]:
     return sorted(result, key=lambda item: item["path"])
 
 
-def validate_release_removal(record: Mapping[str, Any], root: pathlib.Path, runner: Runner) -> None:
+def validate_release_removal(record: Mapping[str, Any], root: pathlib.Path, runner: Runner,
+                             *, idle_deployment_dir: pathlib.Path | None = None) -> None:
     require(record["installationMethod"] == "debian-package", "release ownership installation method differs")
     tag = record["tag"]
     commit = record["sourceCommit"]
@@ -2029,7 +2034,7 @@ def validate_release_removal(record: Mapping[str, Any], root: pathlib.Path, runn
     manifest = record["manifest"]
     require(isinstance(manifest, dict), "release ownership manifest is invalid")
     validated = validate_manifest(manifest, tag=tag, tag_commit=commit)
-    verify_installed_release(root, validated, runner)
+    verify_installed_release(root, validated, runner, idle_deployment_dir=idle_deployment_dir)
     expected = {item["path"]: item["sha256"] for item in validate_recorded_module_artifacts(record["moduleArtifacts"])}
     current = {item["path"]: item["sha256"] for item in validate_recorded_module_artifacts(module_artifacts(root))}
     require(all(current.get(path) == digest for path, digest in expected.items()), "recorded DKMS module artifacts differ from provider ownership")
@@ -2728,7 +2733,7 @@ def require_unchanged_ownership(
 
 
 def verify_passive_release_runtime(record: Mapping[str, Any], root: pathlib.Path,
-                                   runner: Runner) -> bool:
+                                   runner: Runner, *, idle_deployment_dir: pathlib.Path | None = None) -> bool:
     """Revalidate completed runtime removal against the installed predecessor.
 
     Inverse deployment removes its own update entrypoint. A subsequent request
@@ -2741,9 +2746,10 @@ def verify_passive_release_runtime(record: Mapping[str, Any], root: pathlib.Path
     installed_member(root, "proc/modules", "file")
     inventory = release_runtime_inventory(
         existing_inventory(root, runner, strict=True), root, record["manifest"])
-    if inventory["runtimeResidue"]:
+    expected = [] if idle_deployment_dir is None else [str(idle_deployment_dir)]
+    if inventory["runtimeResidue"] != expected:
         return False
-    validate_release_removal(record, root, runner)
+    validate_release_removal(record, root, runner, idle_deployment_dir=idle_deployment_dir)
     library = installed_member(root, "usr/lib/rp1-gpclk-dkms", "directory")
     overlays = library / "overlays"
     require(set(library.rglob("*")) == {
@@ -2762,6 +2768,44 @@ def verify_passive_release_runtime(record: Mapping[str, Any], root: pathlib.Path
     return True
 
 
+def retire_idle_deployment_lock(record_path, record, identity, root, runner):
+    """Retire a pre-journal deployment lock during an owned passive package update."""
+    if record["channel"] != "release" or "runtime" in record:
+        return
+    directory = root / "var/lib/rp1-gpclk-dkms/runtime-admin"
+    if not directory.exists():
+        return
+    installed_member(root, str(directory.relative_to(root)), "directory")
+    original = directory.stat()
+    require(original.st_uid == os.geteuid() and stat.S_IMODE(original.st_mode) == 0o700
+            and not directory.is_mount(), "untrusted deployment lock directory")
+    lock = directory / "lock"
+    entries = set(directory.iterdir())
+    if entries - {lock}:
+        return  # Journals and other runtime state belong to normal runtime recovery.
+    with contextlib.ExitStack() as stack:
+        if lock in entries:
+            fd = os.open(lock, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                    and info.st_uid == os.geteuid() and info.st_nlink == 1
+                    and info.st_size == 0, "untrusted deployment lock")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not verify_passive_release_runtime(record, root, runner, idle_deployment_dir=directory):
+            return
+        require_unchanged_ownership(record_path, record, identity, "idle deployment lock retirement")
+        require(os.path.samestat(directory.lstat(), original) and set(directory.iterdir()) == entries,
+                "deployment directory changed during passive verification")
+        if lock in entries:
+            current = lock.lstat()
+            require(os.path.samestat(current, info) and current.st_size == 0 and current.st_nlink == 1
+                    and current.st_mode == info.st_mode and current.st_uid == info.st_uid,
+                    "deployment lock changed during passive verification")
+            lock.unlink()
+        directory.rmdir()
+
+
 def remove_owned_runtime_for_fresh_activation(
     record_path: pathlib.Path, record: Mapping[str, Any],
     record_identity: os.stat_result, runner: Runner,
@@ -2769,6 +2813,8 @@ def remove_owned_runtime_for_fresh_activation(
 ) -> None:
     if record.get("channel") == "development":
         validate_development_rollback_authority(record, pathlib.Path("/"))
+    if resolved is not None:
+        retire_idle_deployment_lock(record_path, record, record_identity, pathlib.Path("/"), runner)
     if verify_passive_release_runtime(record, pathlib.Path("/"), runner):
         require_unchanged_ownership(record_path, record, record_identity,
                                    "passive predecessor runtime verification")

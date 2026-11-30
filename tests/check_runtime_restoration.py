@@ -102,9 +102,9 @@ class Tests(unittest.TestCase):
             'administratorMasked': False,
             'service': {'LoadState': 'loaded', 'ActiveState': 'active',
                 'UnitFileState': 'enabled', 'MainPID': str(self.system.pid)},
-            'companion': {'contract': 'wsprrypi-route-application-v1',
+            'companion': {'contract': 'wsprrypi-route-application-v1', 'backend': 'rp1-gpclk',
                 'route': 'gpio4', 'transmit': False,
-                'config': '/usr/local/etc/wsprrypi.ini'}}
+                'config': '/var/lib/wsprrypi/application-state/generation-1/configuration'}}
         plan = {'version': 1, 'operation': 'neutral-activation',
             'bindingSha256': self.system.binding_hash, 'artifactSetSha256': 'b' * 64,
             'bootId': self.system.boot, 'lastDeploymentSha256': 'c' * 64,
@@ -115,7 +115,8 @@ class Tests(unittest.TestCase):
             'planSha256': runtime_activation.plan_digest(plan),
             'requestId': '00000000-0000-0000-0000-000000000001',
             'phase': 'complete-neutral', 'controller': self.system.call(),
-            'manager': {}, 'application': {'phase': 'restored'}, 'error': None}
+            'manager': {}, 'application': {'phase': 'restored', 'service': capture['service'],
+                'companion': capture['companion']}, 'error': None}
         (root / 'activation.json').write_text(json.dumps(activation_record))
         self.stack = contextlib.ExitStack()
         for obj, name, value in (
@@ -500,6 +501,91 @@ class Tests(unittest.TestCase):
         self.assertEqual(result['status'], 'error')
         self.assertEqual(result['error']['code'], 'application-restoration-failed')
         self.assertTrue(self.system.inhibited())
+
+
+class NeutralCaptureTests(unittest.TestCase):
+    def setUp(self):
+        self.observation = {
+            'backend': 'rp1-gpclk', 'config': '/var/lib/wsprrypi/application-state/generation-1/configuration',
+            'contract': 'wsprrypi-route-application-v1', 'route': 'gpio4', 'transmit': False}
+        self.running = dict(LoadState='loaded', ActiveState='active', UnitFileState='enabled', MainPID='41')
+        self.stopped = dict(self.running, ActiveState='inactive', MainPID='0')
+        with patch.object(app, 'helper', return_value=self.observation), patch.object(app, 'service', return_value=self.running):
+            self.record = app.neutral_capture()
+
+    def test_backend_route_and_opaque_config(self):
+        for backend in ('rp1-gpclk', 'gpio', 'si5351'):
+            routes = ('gpio4', 'gpio20') if backend == 'rp1-gpclk' else (None, 'gpio4', 'gpio20')
+            for route in routes:
+                observation = dict(self.observation, backend=backend, route=route, config='opaque:profile/2')
+                with self.subTest(backend=backend, route=route):
+                    record = dict(self.record, companion=observation)
+                    self.assertIs(app.validate_neutral_capture(record, require_backend=True), record)
+
+    def test_invalid_evidence(self):
+        for change in ({'backend': 'unknown'}, {'route': None}, {'route': 'gpio5'}, {'extra': 1},
+                       {'contract': 'other'}, {'transmit': 0}, {'transmit': True}, {'transmit': 'false'},
+                       {'config': None}, {'config': ''}, {'config': '  '}, {'config': 'a\0b'},
+                       {'config': 'é' * 2049}):
+            with self.subTest(change=list(change)), self.assertRaises(ValueError):
+                app.validate_neutral_capture(dict(self.record, companion=dict(self.observation, **change)))
+        for change in ({'MainPID': '00'}, {'MainPID': '0'}, {'UnitFileState': []},
+                       {'UnitFileState': 'masked'}, {'ActiveState': 'inactive'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                app.validate_neutral_capture(dict(self.record, service=dict(self.running, **change)))
+        with self.assertRaises(ValueError):
+            admin.strict_json('{"transmit":true,"transmit":false}')
+        missing = dict(self.observation)
+        del missing['config']
+        with self.assertRaises(ValueError):
+            app.validate_neutral_capture(dict(self.record, companion=missing))
+
+    def test_legacy_readable_but_cannot_authorize_either_format_transition(self):
+        legacy = dict(self.observation, config='/usr/local/etc/wsprrypi.ini')
+        del legacy['backend']
+        record = dict(self.record, companion=legacy)
+        before = json.dumps(record)
+        self.assertEqual(app.validate_neutral_capture(record), record)
+        for saved, live in ((record, self.record), (self.record, record), (record, record)):
+            with self.assertRaisesRegex(ValueError, 'lacks backend'):
+                app.verify_neutral_intent(saved, live)
+        self.assertEqual(json.dumps(record), before)
+
+    def test_restoration_rechecks_every_field_before_and_after_effects(self):
+        mask = dict(self.stopped, UnitFileState='masked')
+        for change, service in (({'backend': 'gpio'}, self.stopped), ({'route': 'gpio20'}, self.stopped),
+                                ({'config': 'other'}, self.stopped), ({'transmit': True}, self.stopped),
+                                ({}, mask)):
+            for stage in ('before-release', 'before-start', 'after-start'):
+                with self.subTest(change=change, mask=service == mask, stage=stage):
+                    observations = [dict(self.observation, **change)]
+                    services = [service]
+                    mutations = {'before-release': 0, 'before-start': 1, 'after-start': 2}[stage]
+                    observations[:0] = [self.observation] * mutations
+                    services[:0] = [self.stopped] * mutations
+                    if stage == 'after-start' and service != mask:
+                        services[-1] = dict(self.running, MainPID='99')
+                    with patch.object(app, 'helper', side_effect=observations), patch.object(app, 'service', side_effect=services), \
+                         patch.object(app, 'remove_owned') as release, patch.object(admin, 'run') as command:
+                        with self.assertRaises(ValueError):
+                            app.neutral_restore(self.record)
+                    self.assertEqual(release.call_count, int(mutations > 0))
+                    self.assertEqual(command.call_count, mutations)
+
+    def test_real_restoration_preserves_running_stopped_failed_and_masked_intent(self):
+        masked = dict(self.stopped, LoadState='masked', UnitFileState='masked-runtime')
+        for before, end, phase in ((self.running, dict(self.running, MainPID='72'), 'restored'),
+                                   (self.stopped, self.stopped, 'stopped'),
+                                   (dict(self.stopped, ActiveState='failed'), self.stopped, 'stopped'),
+                                   (masked, masked, 'administrator-masked')):
+            with self.subTest(phase=phase), patch.object(app, 'helper', return_value=self.observation) as helper, \
+                 patch.object(app, 'service', side_effect=[before, masked if before == masked else self.stopped,
+                                                       *([self.stopped] if phase == 'restored' else []), end]), \
+                 patch.object(app, 'remove_owned'), patch.object(admin, 'run') as command:
+                outcome = app.neutral_restore(app.neutral_capture())
+                self.assertEqual((outcome['phase'], outcome['service']), (phase, end))
+                self.assertEqual(command.call_count, 2 if phase == 'restored' else 1)
+                self.assertEqual(helper.call_args.args, ('inspect-stopped' if before == masked else 'inspect',))
 
 
 if __name__ == '__main__': __import__("nonempty_unittest").main()

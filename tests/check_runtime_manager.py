@@ -38,9 +38,9 @@ class System(Machine):
             'administratorMasked': False,
             'service': {'LoadState': 'loaded', 'ActiveState': 'active',
                 'UnitFileState': 'enabled', 'MainPID': '42'},
-            'companion': {'contract': 'wsprrypi-route-application-v1',
+            'companion': {'contract': 'wsprrypi-route-application-v1', 'backend': 'rp1-gpclk',
                 'route': 'gpio4', 'transmit': False,
-                'config': '/usr/local/etc/wsprrypi.ini'}}
+                'config': '/var/lib/wsprrypi/application-state/generation-1/configuration'}}
         plan = {'version': 1, 'operation': 'neutral-activation',
             'bindingSha256': self.binding_hash, 'artifactSetSha256': 'b' * 64,
             'bootId': self.boot, 'lastDeploymentSha256': 'c' * 64,
@@ -51,7 +51,8 @@ class System(Machine):
             'planSha256': runtime_activation.plan_digest(plan),
             'requestId': '00000000-0000-0000-0000-000000000001',
             'phase': 'complete-neutral', 'controller': self.call(),
-            'manager': {}, 'application': {'phase': 'restored'}, 'error': None}
+            'manager': {}, 'application': {'phase': 'restored', 'service': application['service'],
+                'companion': application['companion']}, 'error': None}
     def read_manager_record(self): return copy.deepcopy(self.record)
     def write_manager_record(self, value): self.record = copy.deepcopy(value)
 
@@ -72,9 +73,9 @@ class Files:
             'administratorMasked': False,
             'service': {'LoadState': 'loaded', 'ActiveState': 'active',
                 'UnitFileState': 'enabled', 'MainPID': '42'},
-            'companion': {'contract': 'wsprrypi-route-application-v1',
+            'companion': {'contract': 'wsprrypi-route-application-v1', 'backend': 'rp1-gpclk',
                 'route': 'gpio4', 'transmit': False,
-                'config': '/usr/local/etc/wsprrypi.ini'}}
+                'config': '/var/lib/wsprrypi/application-state/generation-1/configuration'}}
     def read(self, path): return self.values.get(path)
     def write(self, path, data):
         self.values[path] = data
@@ -88,6 +89,9 @@ class Files:
     def application_state(self): return copy.deepcopy(self.application)
     def verify_application(self, expected):
         if expected != self.application: raise ValueError('application changed')
+    def verify_restoration(self, expected):
+        import runtime_application
+        runtime_application.verify_neutral_intent(expected, self.application)
     def quiesce(self): self.mask = True
     def refresh(self): pass
     def preflight_removal(self):
@@ -632,6 +636,17 @@ class Tests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     deploy.remove(files, value, '0'*64 if failure == 'digest' else digest)
                 self.assertIsNone(files.restored)
+
+    def test_inverse_restoration_failure_reports_both_errors_and_retains_inverse(self):
+        files = Files()
+        value = deploy.plan(files, deployment_values(journals_none=True))
+        digest = deploy.plan_hash(value)
+        deploy.apply(files, value, digest)
+        files.restore_fails = True
+        with patch.object(files, 'quiesce', side_effect=[None, ValueError('stop failed')]):
+            with self.assertRaisesRegex(ValueError, 'restore failed; inhibition failure: stop failed'):
+                deploy.remove(files, value, digest)
+        self.assertEqual(deploy.removal_plan(files), value)
 
     def test_removal_retains_barrier_through_application_restore_and_can_retry(self):
         files = Files()
