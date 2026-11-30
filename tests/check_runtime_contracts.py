@@ -21,6 +21,24 @@ from check_runtime_provider import exact_binding
 
 
 class Tests(unittest.TestCase):
+    def test_runtime_manager_write_access_for_stopped_companion(self):
+        units = Path(__file__).resolve().parents[1] / 'systemd'
+        base = (units / 'rp1-gpclk-route-manager@.service').read_text()
+        override = (units / '95-runtime-controller.conf').read_text()
+        writable = set()
+        protection = None
+        for line in (base + '\n' + override).splitlines():
+            name, _, value = line.partition('=')
+            if name == 'ProtectSystem':
+                protection = value
+            if name == 'ReadWritePaths':
+                if not value:
+                    writable.clear()
+                writable.update(value.split())
+        self.assertEqual(protection, 'strict')
+        self.assertEqual(writable, {'/var/lib/rp1-gpclk-dkms', '/etc/systemd/system',
+                                    '/usr/local/etc', '-/var/lib/wsprrypi/application-state'})
+
     def test_binding_rejects_retired_contracts_and_schema_numbers(self):
         current = exact_binding()
         self.assertEqual(binding.validate(current), current)
