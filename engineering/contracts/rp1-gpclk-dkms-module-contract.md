@@ -570,7 +570,7 @@ socket, and application are all verified inactive and inhibited. This remains
 retryable when the recovered activation journal is archived or an interrupted
 retirement has removed only an ordered prefix of dependent journals.
 Applications use the versioned [update preparation contract](runtime-update.md)
-for provider recovery and inverse deployment. The provider binds current application intent before disrupting service and retains that capture across retries through verified restoration. The retained deployment continues to identify the inverse file operation. The provider interprets sessions,
+for provider recovery and inverse deployment. The provider binds current application intent before disrupting service and retains that capture across retries through verified restoration. For an attributable v1.1.1 installation already recovered behind its inhibitor without an update checkpoint, preparation binds the complete recovered journal chain to a keep-stopped disposition and releases the owned inhibitor after inverse deployment. WsprryPi owns the subsequent service start. The retained deployment continues to identify the inverse file operation. The provider interprets sessions,
 generations, journals and interrupted removal; applications retain version
 selection, installation provenance, configuration and service orchestration.
 The update contract also exposes a provider-validated installation receipt.

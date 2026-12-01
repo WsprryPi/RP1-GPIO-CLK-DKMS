@@ -17,9 +17,16 @@ jobs:
       - name: Install build tools
         timeout-minutes: 15
         run: |
-          printf '%s\n' 'https://mirrors.edge.kernel.org/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt > /dev/null
-          sudo apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y build-essential device-tree-compiler shellcheck debhelper dh-dkms python3-jsonschema zstd
+          packages=(build-essential device-tree-compiler shellcheck debhelper dh-dkms python3-jsonschema zstd)
+          apt=(apt-get -o APT::Update::Error-Mode=any -o Acquire::Languages=none -o Acquire::ForceIPv4=true -o Acquire::Retries=1 -o Acquire::https::Timeout=15)
+          for mirror in https://mirror.math.princeton.edu/pub/ubuntu/ https://archive.ubuntu.com/ubuntu/ https://mirrors.edge.kernel.org/ubuntu/; do
+            printf '%s\n' "$mirror" | sudo tee /etc/apt/apt-mirrors.txt > /dev/null
+            if sudo timeout 120 "${apt[@]}" update && sudo timeout 120 "${apt[@]}" --download-only install -y "${packages[@]}"; then
+              sudo "${apt[@]}" --no-download install -y "${packages[@]}"
+              exit 0
+            fi
+          done
+          exit 1
       - name: Offline contracts and host C tests
         run: make check
       - name: Validate exact development manifest schema

@@ -1208,6 +1208,60 @@ def recovered_route_retirement(system):
         transactions, controller, observed['bootId'], observed['bindingSha256'])
 
 
+def interrupted_update_evidence(system):
+    """Prove the complete pre-checkpoint recovery chain before adopting it."""
+    recovery = recovery_plan(system)
+    journal = system.read_record(JOURNAL)
+    if (not recovery['alreadyRecovered'] or
+            recovery['activationJournalSha256'] != admin.digest(canonical(journal)) or
+            any(journal[key] is not None for key in ('controller', 'manager', 'application', 'error'))):
+        raise ValueError('activation journal does not identify completed inhibited recovery')
+    records = recovered_route_retirement(system)
+    for name in RETIREMENT_TRANSACTIONS:
+        if not records or records[name] is None:
+            raise ValueError('missing recovered update evidence: ' + name)
+    app = records['application.json']
+    manager = records['manager.json']
+    state = manager['response']['state']
+    captured = state.get('application')
+    application.validate_journal(captured)
+    if (app['phase'] != 'route-recovered' or app.get('operation', 'switch') != 'switch' or
+            captured['phase'] not in application.TERMINAL or
+            (captured['phase'] == 'restored') != (captured['ready'] is not None) or
+            (captured['wasActive'] and captured['administratorMasked']) or
+            (captured['phase'] != 'restored' and
+             (captured['wasActive'] or (captured['phase'] == 'administrator-masked') != captured['administratorMasked'])) or
+            dict(captured, phase='route-recovered') != app or
+            system.retirement_idle(app) is not None):
+        raise ValueError('application recovery differs from the completed manager capture')
+    request = dict(schemaVersion=1, operation='recover', execute=True,
+                   actor=manager['actor'], requestId=manager['requestId'])
+    if (manager['fingerprint'] != admin.digest(json.dumps(request, sort_keys=True).encode()) or
+            manager['response']['status'] != 'recovered-inhibited' or
+            state.get('profile') != 'runtime' or state.get('outputEnabled') is not False or
+            state.get('applicationRestoration') is not True or
+            state.get('applicationInhibited') is not True or state.get('activeRoute', 'unknown') is not None):
+        raise ValueError('manager recovery response does not establish inactive route ownership')
+    return {**{name: plan_digest(value) for name, value in records.items()},
+            'activation.json': recovery['activationJournalSha256']}
+
+
+def verify_update_retirement(system, digests):
+    """Only a prefix of the reviewed dependency-ordered retirement may be gone."""
+    seen = False
+    for name in (*RETIREMENT_TRANSACTIONS, 'activation.json'):
+        record = system.read_record(admin.STATE / name)
+        if record is None:
+            if seen:
+                raise ValueError('recovered update journal retirement order differs: ' + name)
+        elif admin.digest(canonical(record)) != digests[name]:
+            raise ValueError('recovered update journal changed: ' + name)
+        else:
+            seen = True
+    if system.retirement_idle(None) is not None:
+        raise ValueError('an idle override appeared during recovered update retirement')
+
+
 def recovery_plan(system):
     observed = observe(system)
     journal = observed['activationJournal']

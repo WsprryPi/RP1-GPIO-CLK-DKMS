@@ -240,6 +240,15 @@ class Host:
             expected = value['application'] if restoration is None else restoration
             self.files.verify_restoration(expected, observe=observe)
             system = self.update_system()
+            checkpoint = read_update_intent(self.files) if restoration is not None else None
+            verify_inhibited = None
+            if checkpoint and checkpoint['version'] == 2:
+                def check_stopped_service():
+                    if not system.inhibitor() or observe()['wasActive']:
+                        raise ValueError('recovered update lost its stopped and inhibited service')
+                verify_inhibited = check_stopped_service
+                if self.files.read(deployment.LAST_DEPLOYMENT) is not None:
+                    verify_inhibited()
             journal = system.read_record(activation.JOURNAL)
             transactions = None
             if journal is not None and journal.get('phase') == 'recovered-inhibited':
@@ -272,7 +281,8 @@ class Host:
                     transactions = activation.recovered_route_retirement(system)
                     if transactions is not None:
                         system.retire_transactions(transactions)
-            deployment.remove(self.files, value, approved, restoration=restoration, observe=observe)
+            deployment.remove(self.files, value, approved, restoration=restoration, observe=observe,
+                              verify_inhibited=verify_inhibited)
         self.files.prune_removed_directories()
         return {'status': 'removed-exact-deployment'}
 
@@ -491,11 +501,23 @@ def read_update_intent(files):
     intent = record['intent']
     fields = {'version', 'identity', 'bootId', 'deploymentSha256', 'companionSha256',
               'serviceFragment', 'application'}
-    if (set(intent) != fields or type(intent['version']) is not int or intent['version'] != 1 or
+    version = intent.get('version')
+    if version == 2:
+        fields |= {'disposition', 'journalSha256'}
+        digests = intent.get('journalSha256')
+        if (intent.get('disposition') != 'keep-stopped' or not isinstance(digests, dict) or
+                set(digests) != {*activation.RETIREMENT_TRANSACTIONS, 'activation.json'} or
+                any(not isinstance(v, str) or not re.fullmatch('[0-9a-f]{64}', v) for v in digests.values())):
+            raise ValueError('invalid recovered update evidence or disposition')
+    if (set(intent) != fields or type(version) is not int or version not in (1, 2) or
             any(not isinstance(intent[key], str) or not re.fullmatch('[0-9a-f]{64}', intent[key])
                 for key in ('deploymentSha256', 'companionSha256'))):
         raise ValueError('invalid application update checkpoint fields')
     application.validate_neutral_capture(intent['application'], require_backend=True)
+    if version == 2 and (not isinstance(intent['identity'], dict) or
+                         intent['identity'].get('sourceCommit') != runtime_binding.V111_SOURCE or
+                         intent['application']['wasActive']):
+        raise ValueError('recovered update checkpoint lacks a stopped predecessor')
     return intent
 
 
@@ -515,7 +537,7 @@ def capture_update_service(host, companion, saved):
     return current, service['fragment']
 
 
-def update_application(host, request, binding, retained, pending, saved):
+def update_application(host, request, binding, retained, pending, saved, action):
     """Return the original, authenticated application intent for this update."""
     system = host.update_system()
     boot = system.boot()
@@ -534,8 +556,18 @@ def update_application(host, request, binding, retained, pending, saved):
     else:
         companion = saved['companionSha256']
     inhibited = system.inhibitor()
+    recovery = None
     if saved is None and (inhibited or pending):
-        raise ValueError('interrupted preparation lacks pre-inhibition application evidence')
+        if (pending or action != 'remove-deployment' or request['sourceCommit'] != runtime_binding.V111_SOURCE
+                or binding['value']['kernel'] != host.running_kernel()):
+            raise ValueError('interrupted preparation lacks pre-inhibition application evidence')
+        recovery = activation.interrupted_update_evidence(system)
+    if saved is not None and saved['version'] == 2:
+        if action not in ('remove-deployment', 'finish-update'):
+            raise ValueError('recovered update no longer has an inactive inverse deployment')
+        activation.verify_update_retirement(system, saved['journalSha256'])
+        if not finishing and not inhibited and not (pending and host.files.read(deployment.LAST_DEPLOYMENT) is None):
+            raise ValueError('owned update inhibitor disappeared before inverse deployment')
     current, fragment = capture_update_service(host, companion, saved)
     if saved is None:
         original = retained['application']
@@ -544,8 +576,13 @@ def update_application(host, request, binding, retained, pending, saved):
                 original['administratorMasked'] != current['administratorMasked'] or
                 any(current['companion'][key] != value for key, value in original['companion'].items())):
             raise ValueError('legacy restoration intent is unproven')
-        return {'version': 1, 'identity': request, 'bootId': boot, 'deploymentSha256': inverse,
+        intent = {'version': 1, 'identity': request, 'bootId': boot, 'deploymentSha256': inverse,
                 'companionSha256': companion, 'serviceFragment': fragment, 'application': current}
+        if recovery is not None:
+            if current['wasActive']:
+                raise ValueError('recovered update requires a stopped application')
+            intent.update(version=2, disposition='keep-stopped', journalSha256=recovery)
+        return intent
     expected = saved['application']
     application.verify_neutral_intent(expected, current)
     if finishing:
@@ -681,7 +718,7 @@ def update_plan(host, request):
             host.files.preflight_removal()
         if binding.get('status') == 'valid' and binding['value']['kernel'] == host.running_kernel():
             host.files.verify_external(binding['value'])
-        intent = update_application(host, request, binding, retained, pending, saved)
+        intent = update_application(host, request, binding, retained, pending, saved, action)
     elif saved is not None:
         raise ValueError('unresolved application update checkpoint')
     plan = {'version': 1, 'goal': 'prepare-application-update', 'identity': request,
@@ -751,6 +788,10 @@ def update_execute(host, request, approved):
             if update_plan(host, request) != reviewed:
                 raise ValueError('update plan changed before first effect')
         def observe_restoration():
+            if intent['version'] == 2:
+                if read_update_intent(host.files) != intent:
+                    raise ValueError('recovered update checkpoint changed during inverse deployment')
+                activation.verify_update_retirement(host.update_system(), intent['journalSha256'])
             current, _ = capture_update_service(host, intent['companionSha256'], intent)
             return current
 
@@ -793,10 +834,14 @@ def update_execute(host, request, approved):
             following = update_plan(host, request)
         if following['planSha256'] == approved and action != 'prepared':
             raise ValueError('update did not advance; no effect will be retried')
-        return {'schemaVersion': 1, 'contract': UPDATE_CONTRACT,
+        reply = {'schemaVersion': 1, 'contract': UPDATE_CONTRACT,
                 'operation': 'update-execute', 'identity': request,
                 'planSha256': approved, 'status': following['status'],
                 'postconditions': following['postconditions']}
+        if following['status'] == 'prepared' and intent and intent['version'] == 2:
+            reply['applicationOutcome'] = ('administrator-masked' if intent['application']['administratorMasked']
+                                           else 'kept-stopped')
+        return reply
 
 
 def inspect(host, bundle=None, requested=None, configured=None, persisted=None):
@@ -1194,6 +1239,8 @@ def main(host=None):
                     detail += '. wsprrypi.service is running without the provider inhibitor'
             except (ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError):
                 pass  # Preserve the underlying failure when the service observation fails.
+            detail += ('. Retain the installer log and provider records under '
+                       '/var/lib/rp1-gpclk-dkms for maintainer review')
             raise ValueError(detail) from error
         emit(result)
         return 0
