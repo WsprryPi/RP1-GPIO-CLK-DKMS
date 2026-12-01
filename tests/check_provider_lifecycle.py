@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import importlib.util
@@ -1561,6 +1562,51 @@ class ApplyPolicyTests(RunnerFixtures, unittest.TestCase):
             self.assertEqual(replacement["schema"], MOD.RECORD_SCHEMA)
             self.assertNotIn("runtime", replacement)
 
+
+    def test_candidate_prepares_v111_saved_gpio_and_surfaces_post_stop_refusal(self):
+        import check_runtime_provider as fixture
+        provider = fixture.provider
+        source = '90f206afd7aaa59411cba40688f0178db8cfe256'
+        candidate = ROOT / 'scripts/runtime_provider.py'
+        for backend, route, drift in (('gpio', 'gpio4', False), ('si5351', None, False), ('gpio', 'gpio4', True)):
+            with self.subTest(backend=backend, drift=drift), contextlib.ExitStack() as stack:
+                host = fixture.RemovalHost(activated=True, source_commit=source, product_version='1.1.1')
+                receipt = provider.installation_status(host)['receipt']
+                record = {'schema': MOD.RECORD_SCHEMA, 'channel': 'development',
+                    'sourceCommit': source, 'productVersion': receipt['productVersion'], 'runtime': receipt}
+                args = self.runtime_update_args()
+                plan = json.loads((self.state / 'plan.json').read_text())
+                plan['resolved']['checkout'] = {'commit': plan['resolved']['commit']}
+                MOD.atomic_json(self.state / 'plan.json', plan)
+                stack.enter_context(mock.patch.object(MOD, 'load_ownership_record',
+                    return_value=(record, mock.sentinel.identity, None)))
+                for name in ('validate_candidate_before_update', 'retain_provider_migration',
+                             'validate_development_rollback_authority', 'require_unchanged_ownership',
+                             'remove_empty_runtime_dropin'):
+                    stack.enter_context(mock.patch.object(MOD, name))
+                stack.enter_context(mock.patch.object(MOD, 'revalidate_checkout', return_value=ROOT))
+                replace = stack.enter_context(mock.patch.object(MOD, 'replace_owned_record'))
+                host.system.app['companion'].update(backend=backend, route=route)
+                def invoke(argv, *, check):
+                    self.assertEqual(argv[:2], ['python3', str(candidate)])
+                    out, err = io.StringIO(), io.StringIO()
+                    with mock.patch.object(sys, 'argv', argv[1:]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        status = provider.cli(host)
+                    if drift and argv[2] == 'update-execute':
+                        host.system.app['companion']['backend'] = 'si5351'
+                    return MOD.CommandResult(out.getvalue(), err.getvalue(), status)
+                runner = mock.Mock(run=invoke)
+                if drift:
+                    with self.assertRaisesRegex(MOD.RuntimeOperationError,
+                            'application intent changed.*wsprrypi.service is stopped and remains inhibited'):
+                        MOD.prepare_runtime_update(args, runner)
+                    replace.assert_not_called()
+                else:
+                    MOD.prepare_runtime_update(args, runner)
+                    replace.assert_called_once()
+                    self.assertTrue(host.update_absent())
+                self.assertEqual(host.system.application_active, not drift)
+                self.assertEqual(host.system.inhibited, drift)
 
     def test_update_checks_rollback_authority_before_provider_effects(self):
         with mock.patch.object(MOD, 'validate_development_rollback_authority',

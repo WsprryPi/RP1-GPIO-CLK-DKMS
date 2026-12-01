@@ -39,6 +39,7 @@ RUNTIME_ARTIFACTS = (
     "/etc/rp1-gpclk-dkms/runtime-controller.json",
     "/etc/systemd/system/rp1-gpclk-route-manager@.service.d/95-runtime-controller.conf",
     "/var/lib/rp1-gpclk-dkms/runtime-admin",
+    "/var/lib/rp1-gpclk-dkms/update-application.json",
     "/usr/lib/rp1-gpclk-dkms/runtime-uapi",
     "/usr/lib/rp1-gpclk-dkms/runtime-overlays",
     "/usr/lib/rp1-gpclk-dkms/runtime_application.py",

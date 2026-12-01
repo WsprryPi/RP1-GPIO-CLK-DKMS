@@ -151,7 +151,8 @@ def systemd_unit(name, include_main_pid=False):
 
 
 class Linux:
-    def __init__(self, wait_for_lock=False, allow_activation_query=False):
+    def __init__(self, wait_for_lock=False, allow_activation_query=False, *, binding_validator=validate_binding):
+        self.binding_validator = binding_validator
         self.wait_for_lock = wait_for_lock
         self.allow_activation_query = allow_activation_query
         self.lock = self.fd = None
@@ -197,7 +198,7 @@ class Linux:
         raw = read_regular(BINDING)
         self.binding = strict_json(raw)
         self.binding_hash = digest(raw)
-        validate_binding(self.binding)
+        self.binding_validator(self.binding)
         if self.binding['kernel'] != os.uname().release:
             raise ValueError('binding kernel differs from running kernel')
         activation = self.read_record('activation.json')

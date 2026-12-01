@@ -58,7 +58,7 @@ class System(Machine):
 
 
 class Files:
-    def packaged_baseline(self): return {}
+    def packaged_baseline(self, *, cleanup_pending=False): return {}
     def __init__(self):
         self.values = {}
         self.count = 0
@@ -89,14 +89,14 @@ class Files:
     def application_state(self): return copy.deepcopy(self.application)
     def verify_application(self, expected):
         if expected != self.application: raise ValueError('application changed')
-    def verify_restoration(self, expected):
+    def verify_restoration(self, expected, *, observe=None):
         import runtime_application
-        runtime_application.verify_neutral_intent(expected, self.application)
+        runtime_application.verify_neutral_intent(expected, observe() if observe else self.application)
     def quiesce(self): self.mask = True
     def refresh(self): pass
     def preflight_removal(self):
         if not self.removal_safe: raise ValueError('active runtime')
-    def restore_application(self, capture):
+    def restore_application(self, capture, *, observe=None):
         if self.restore_fails: raise ValueError('restore failed')
         self.restored = copy.deepcopy(capture)
 

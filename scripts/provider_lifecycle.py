@@ -1274,6 +1274,7 @@ def runtime_residue_inventory(root: pathlib.Path) -> list[str]:
         "/usr/lib/systemd/system/rp1-gpclk-route-manager.socket",
         "/usr/lib/systemd/system/rp1-gpclk-route-manager@.service",
         "/var/lib/rp1-gpclk-dkms/runtime-admin",
+        "/var/lib/rp1-gpclk-dkms/update-application.json",
         "/run/rp1-gpclk-dkms/route-manager.sock",
         "/usr/lib/rp1-gpclk-dkms/runtime-uapi",
         "/usr/lib/rp1-gpclk-dkms/runtime-overlays",

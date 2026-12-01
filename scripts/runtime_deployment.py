@@ -23,11 +23,22 @@ from runtime_layout import INVENTORY
 MAX_FILE_BYTES = 32*1024*1024
 MAX_JOURNAL_BYTES = 32*1024*1024
 BINDING = str(admin.BINDING)
+UPDATE_INTENT = str(admin.STATE.parent / 'update-application.json')
 LAST_DEPLOYMENT = str(admin.STATE / 'last-deployment.json')
 JOURNALS = {str(admin.STATE / name) for name in
             ('transaction.json', 'manager.json', 'application.json', 'activation.json')}
 DESTINATIONS = set(INVENTORY) | {BINDING} | JOURNALS
 RUNTIME_LIBRARY = Path('/usr/lib/rp1-gpclk-dkms')
+
+REMOVAL_UNITS = {
+    'rp1-gpclk-route-manager.socket': '/usr/lib/systemd/system/rp1-gpclk-route-manager.socket',
+    admin.ROUTE_MANAGER_TEMPLATE: '/usr/lib/systemd/system/rp1-gpclk-route-manager@.service',
+}
+
+
+def removable_unit(observed, fragment):
+    return (observed.get('load') == 'loaded' and observed.get('fragment') == fragment and
+            observed.get('enabled') in ('disabled', 'static'))
 
 
 def provision_state():
@@ -139,7 +150,7 @@ class Files:
     def package_version(self, root):
         return DEBIAN
 
-    def packaged_baseline(self, root=Path('/')):
+    def packaged_baseline(self, root=Path('/'), *, cleanup_pending=False):
         """Authenticate passive package files that inverse deployment restores.
 
         This is observational package ownership, never permission to mutate it.
@@ -168,6 +179,16 @@ class Files:
         library = root/'usr/lib/rp1-gpclk-dkms'
         overlays = library/'overlays'
         expected = {overlays, overlays/'rp1-gpclk-gpio4.dtbo', overlays/'rp1-gpclk-gpio20.dtbo'}
+        if cleanup_pending:
+            # Only the known, empty runtime directories and derived bytecode
+            # can still await pruning after the inverse bytes are restored.
+            for name in ('schema', 'runtime-uapi', 'runtime-overlays', '__pycache__'):
+                directory = library / name
+                if directory.exists():
+                    admin.safe_directory(directory)
+                    expected.add(directory)
+                    if name == '__pycache__':
+                        expected.update(self.runtime_bytecode(directory, 0))
         if set(library.rglob('*')) != expected:
             raise ValueError('unexpected residue beside passive package overlays')
         return result
@@ -175,6 +196,11 @@ class Files:
     def read(self, path):
         try:
             admin.safe_directory(Path(path).parent)
+            if path == UPDATE_INTENT:
+                info = Path(path).lstat()
+                if stat.S_IMODE(info.st_mode) != 0o600 or info.st_gid or info.st_nlink != 1:
+                    raise ValueError('untrusted application update checkpoint')
+                return admin.read_regular(path, 64*1024)
             if path in INVENTORY or path == BINDING:
                 if stat.S_IMODE(Path(path).lstat().st_mode) != 0o644:
                     raise ValueError('destination mode is not 0644; preserve and review: '+path)
@@ -203,7 +229,7 @@ class Files:
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(data)
                 stream.flush()
-                os.fchmod(stream.fileno(), 0o600 if path.is_relative_to(admin.STATE) else 0o644)
+                os.fchmod(stream.fileno(), 0o600 if path.is_relative_to(admin.STATE) or str(path) == UPDATE_INTENT else 0o644)
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
             admin.fsync_dir(path.parent)
@@ -262,9 +288,10 @@ class Files:
             return retained
         return application.neutral_capture()
 
-    def verify_restoration(self, expected):
+    def verify_restoration(self, expected, *, observe=None):
         import runtime_application as application
-        application.verify_neutral_intent(expected, application.neutral_capture())
+        capture = observe or application.neutral_capture
+        application.verify_neutral_intent(expected, capture())
 
     def verify_application(self, expected):
         if self.application_state() != expected:
@@ -280,13 +307,7 @@ class Files:
                      '/run/rp1-gpclk-dkms/route-manager.sock'):
             if Path(path).exists():
                 raise ValueError('active runtime endpoint blocks deployment removal: '+path)
-        units = {
-            'rp1-gpclk-route-manager.socket':
-                '/usr/lib/systemd/system/rp1-gpclk-route-manager.socket',
-            admin.ROUTE_MANAGER_TEMPLATE:
-                '/usr/lib/systemd/system/rp1-gpclk-route-manager@.service',
-        }
-        for unit, fragment in units.items():
+        for unit, fragment in REMOVAL_UNITS.items():
             observed = admin.systemd_unit(unit)
             # Inverse deployment may already have removed these exact files
             # before interruption. Missing units are admissible only with a
@@ -299,15 +320,23 @@ class Files:
                 if (decode(retained['files'][fragment]['before']) is None and
                         self.read(fragment) is None):
                     continue
-            if (observed['load'] != 'loaded' or
-                    observed['active'] not in ('inactive', 'failed') or
-                    observed['enabled'] not in ('disabled', 'static') or
-                    observed['fragment'] != fragment):
+            if not removable_unit(observed, fragment) or observed['active'] not in ('inactive', 'failed'):
                 raise ValueError('active or substituted runtime unit blocks deployment removal: '+unit)
 
-    def restore_application(self, capture):
+    def restore_application(self, capture, *, observe=None):
         import runtime_application as application
-        return application.neutral_restore(capture)
+        return application.neutral_restore(capture, observe=observe)
+
+    @staticmethod
+    def runtime_bytecode(cache, expected_uid):
+        admin.safe_directory(cache)
+        members = list(cache.iterdir())
+        for path in members:
+            info = path.lstat()
+            if (not re.fullmatch(r'(?:runtime_[A-Za-z0-9_]+|package_preflight)\.cpython-[0-9]+\.pyc', path.name) or
+                    not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid or info.st_mode & 0o022):
+                raise ValueError('unexpected runtime bytecode residue: '+str(path))
+        return members
 
     def prune_removed_directories(self, expected_uid=0):
         locks = []
@@ -366,14 +395,7 @@ class Files:
             pass
         cache = RUNTIME_LIBRARY / '__pycache__'
         try:
-            admin.safe_directory(cache)
-            for path in cache.iterdir():
-                info = path.lstat()
-                if (not re.fullmatch(r'(?:runtime_[A-Za-z0-9_]+|package_preflight)\.cpython-[0-9]+\.pyc',
-                                     path.name) or
-                        not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid or
-                        stat.S_IMODE(info.st_mode) & 0o022 or info.st_nlink != 1):
-                    raise ValueError('unexpected runtime bytecode residue: '+str(path))
+            for path in self.runtime_bytecode(cache, expected_uid):
                 path.unlink()
                 admin.fsync_dir(cache)
             cache.rmdir()
@@ -417,7 +439,7 @@ class RemovalFiles(Files):
         if (not isinstance(receipt, dict) or set(receipt) != fields or
                 receipt['repository'] != REPOSITORY or receipt['lifecycle'] != LIFECYCLE or
                 (receipt['productVersion'], receipt['debianVersion']) not in
-                    ((VERSION, DEBIAN), ('1.0.0', '1.0.0-1'))):
+                    ((VERSION, DEBIAN), ('1.1.1', '1.1.1-1'), ('1.0.0', '1.0.0-1'))):
             raise ValueError('unsupported passive predecessor package')
         return receipt['debianVersion']
 
@@ -429,7 +451,13 @@ class PreviousKernelRemovalFiles(RemovalFiles):
         super().verify_external(binding, retained_kernel=True)
 
 
+def require_no_update(files):
+    if files.read(UPDATE_INTENT) is not None:
+        raise ValueError('application update pending; use reviewed update preparation')
+
+
 def plan(files, values):
+    require_no_update(files)
     if set(values) != DESTINATIONS:
         raise ValueError('fixed deployment inventory required')
     application = files.application_state()
@@ -465,7 +493,25 @@ def journal_bytes(value):
     return serialized
 
 
+def validate_update_inverse(retained, binding):
+    if not isinstance(retained, dict) or retained.get('previousDeployment') is not None:
+        raise ValueError('update requires an exact unstacked inverse deployment')
+    journal_bytes(retained)
+    raw = decode(retained['files'][BINDING]['after'])
+    if admin.strict_json(raw) != binding['value'] or admin.digest(raw) != binding['sha256']:
+        raise ValueError('update inverse binding differs')
+    for path, expected in binding['value']['files'].items():
+        payload = decode(retained['files'][path]['after'])
+        if payload is None or admin.digest(payload) != expected:
+            raise ValueError('update inverse payload differs: ' + path)
+    if any(decode(retained['files'][path]['after']) is not None
+           for path in JOURNALS):
+        raise ValueError('update inverse contains runtime journals')
+
+
 def apply(files, value, approved, recover=False, retain_barrier=False):
+    if not retain_barrier:
+        require_no_update(files)
     encoded = journal_bytes(value)
     if plan_hash(value) != approved or value.get('version') != 1 or set(value['files']) != DESTINATIONS:
         raise ValueError('reviewed plan digest/inventory required')
@@ -512,16 +558,17 @@ def apply(files, value, approved, recover=False, retain_barrier=False):
         files.write(pending, None)
 
 
-def remove(files, value, approved, *, restoration=None):
+def remove(files, value, approved, *, restoration=None, observe=None):
     if plan_hash(value) != approved or removal_plan(files) != value:
         raise ValueError('reviewed deployment removal plan changed before mutation')
     if restoration is None:
+        require_no_update(files)
         restoration = value['application']
-    files.verify_restoration(restoration)
+    files.verify_restoration(restoration, observe=observe)
     files.preflight_removal()
     apply(files, value, approved, recover=True, retain_barrier=True)
     try:
-        files.restore_application(restoration)
+        files.restore_application(restoration, observe=observe)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         try:
             files.quiesce()

@@ -451,6 +451,7 @@ def check(root=Path('/'), operation='configure'):
                  'run/rp1-gpclk-dkms/route-manager.sock',
                  'etc/rp1-gpclk-dkms/runtime-controller.json',
                  'var/lib/rp1-gpclk-dkms/runtime-admin',
+                 'var/lib/rp1-gpclk-dkms/update-application.json',
                  'var/lib/rp1-gpclk-dkms/route-transactions',
                  'var/lib/rp1-gpclk-dkms/development',
                  'etc/rp1-gpclk-dkms/development',

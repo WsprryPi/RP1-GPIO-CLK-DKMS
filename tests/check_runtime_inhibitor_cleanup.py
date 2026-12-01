@@ -101,6 +101,7 @@ class Tests(unittest.TestCase):
             MODULE.SERVICE_UNITS[0],
             MODULE.SERVICE_UNITS[1],
             MODULE.RUNTIME_ARTIFACTS[0],
+            "/var/lib/rp1-gpclk-dkms/update-application.json",
         )
         for candidate in candidates:
             with self.subTest(candidate=candidate):

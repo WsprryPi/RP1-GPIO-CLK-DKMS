@@ -214,13 +214,15 @@ class Linux:
         uuid.UUID(value)
         return value
 
+    binding_validator = staticmethod(runtime_binding.validate)
+
     def binding(self):
         return self._binding()
 
     def _binding(self, *, previous_kernel=False):
         self.trusted_file(admin.BINDING, 0o644)
         raw = admin.read_regular(admin.BINDING)
-        validator = runtime_binding.validate_for_removal if previous_kernel else runtime_binding.validate
+        validator = runtime_binding.validate_for_removal if previous_kernel else self.binding_validator
         value = validator(admin.strict_json(raw))
         if value['kernel'] != os.uname().release and not previous_kernel:
             raise ValueError('activation binding kernel differs from running kernel')
@@ -805,12 +807,8 @@ def retire(system, reviewed, approved, lock=deployment.mutation_lock):
         'activationJournalSha256': reviewed['activationJournalSha256']}
 
 
-def neutral_ready(observation, *, current_service=False):
-    # Activation completion verifies the captured service intent strictly.
-    # Later passive readiness must allow an administrator/installer to start,
-    # stop or restart that application without invalidating neutral hardware.
-    service = observation.get('applicationService', {})
-    stable_service = (
+def stable_application_service(service):
+    canonical = (
         service.get('fragment') in ('/etc/systemd/system/wsprrypi.service',
                                     '/usr/lib/systemd/system/wsprrypi.service') and
         ((service.get('load') == 'loaded' and service.get('active') == 'active' and
@@ -819,10 +817,16 @@ def neutral_ready(observation, *, current_service=False):
           int(service['MainPID']) > 0) or
          (service.get('load') in ('loaded', 'masked') and
           service.get('active') in ('inactive', 'failed') and service.get('MainPID') == '0')))
-    stable_service = stable_service or (
+    return canonical or (
         service.get('fragment') == '/dev/null' and service.get('load') == 'masked' and
         service.get('enabled') in ('masked', 'masked-runtime') and
         service.get('active') in ('inactive', 'failed') and service.get('MainPID') == '0')
+
+
+def neutral_ready(observation, *, current_service=False):
+    # Activation completion verifies the captured service intent strictly.
+    # Later passive readiness must allow an administrator/installer to start,
+    # stop or restart that application without invalidating neutral hardware.
     journal = observation['activationJournal']
     return bool(journal and journal['phase'] == 'complete-neutral' and
         journal['plan']['bindingSha256'] == observation['bindingSha256'] and
@@ -847,7 +851,7 @@ def neutral_ready(observation, *, current_service=False):
         observation['managerService'].get('fragment') ==
             '/usr/lib/systemd/system/rp1-gpclk-route-manager@.service' and
         not observation['inhibited'] and
-        (stable_service if current_service else
+        (stable_application_service(observation.get('applicationService', {})) if current_service else
          restored_application_matches(journal, observation['applicationService'])) and
         isinstance(journal.get('application'), dict) and
         journal['application'].get('phase') in application.TERMINAL)

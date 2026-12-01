@@ -499,7 +499,7 @@ class Tests(unittest.TestCase):
             retire_journal=lambda current: events.append(('retire', current)),
             retire_transactions=lambda current: events.append(
                 ('retire-transactions', current)))
-        files = SimpleNamespace(verify_restoration=lambda record: events.append(('verify', record)),
+        files = SimpleNamespace(read=lambda path: None, verify_restoration=lambda record, *, observe=None: events.append(('verify', record)),
             prune_removed_directories=lambda: events.append(('prune', None)))
         host = provider.Host.__new__(provider.Host)
         host.files = files
@@ -507,7 +507,7 @@ class Tests(unittest.TestCase):
                           return_value=contextlib.nullcontext()), \
              patch.object(provider.deployment, 'removal_plan', return_value=value), \
              patch.object(provider.deployment, 'remove',
-                          side_effect=lambda *args: events.append(('remove', None))), \
+                          side_effect=lambda *args, **kw: events.append(('remove', None))), \
              patch.object(provider.activation, 'Linux', return_value=system), \
              patch.object(provider.activation, 'recovery_plan',
                           return_value={'alreadyRecovered': True}), \
@@ -530,14 +530,14 @@ class Tests(unittest.TestCase):
                 ('retire-transactions', current)))
         host = provider.Host.__new__(provider.Host)
         host.files = SimpleNamespace(
-            verify_restoration=lambda record: events.append(('verify', record)),
+            verify_restoration=lambda record, *, observe=None: events.append(('verify', record)),
             read=lambda path: None,
             prune_removed_directories=lambda: events.append(('prune', None)))
         with patch.object(provider.deployment, 'mutation_lock',
                           return_value=contextlib.nullcontext()), \
              patch.object(provider.deployment, 'removal_plan', return_value=value), \
              patch.object(provider.deployment, 'remove',
-                          side_effect=lambda *args: events.append(('remove', None))), \
+                          side_effect=lambda *args, **kw: events.append(('remove', None))), \
              patch.object(provider.activation, 'Linux', return_value=system), \
              patch.object(provider.activation, 'recovered_route_retirement',
                           return_value=transactions):
@@ -952,14 +952,28 @@ class Tests(unittest.TestCase):
 
 class UpdateHost(Host):
     """Real activation planners/executors over the existing offline system."""
-    def __init__(self, active=True, masked=False, removed=False):
+    def __init__(self, active=True, masked=False, removed=False, source_commit=None, product_version=VERSION):
         import check_runtime_activation as fixture
         super().__init__()
+        import check_runtime_manager as manager_fixture
+        self.files = manager_fixture.Files()
+        self.files.prune_removed_directories = lambda: None
         self.fixture = fixture
         self.system = fixture.System(fixture.captured(active, masked))
+        if source_commit is not None:
+            self.value.update(sourceCommit=source_commit, productVersion=product_version,
+                compatibilityIdentities={r: f'v{product_version}-rp1-{r}' for r in ('gpio4', 'gpio20')})
+            for name, module in self.value['modules'].items():
+                module['version'] = self._modules[name]['version'] = product_version
+            self.value.pop('artifactSetSha256')
+            self.value['artifactSetSha256'] = binding.canonical_digest(self.value)
         self.system.binding_value = self.value
         self.system.raw = json.dumps(self.value, sort_keys=True).encode()
         self.system.deployed['files'][provider.deployment.BINDING]['after'] = provider.deployment.encode(self.system.raw)
+        for path in provider.deployment.INVENTORY:
+            self.system.deployed['files'][path]['after'] = provider.deployment.encode(path.encode())
+        for path in provider.deployment.JOURNALS:
+            self.system.deployed['files'][path]['after'] = None
         self.system.deployment_raw = provider.deployment.journal_bytes(self.system.deployed)
         initial = provider.activation.activation_plan(self.system)
         provider.activation.ensure(self.system, initial, provider.activation.plan_digest(initial), fixture.lock)
@@ -975,6 +989,10 @@ class UpdateHost(Host):
         self.busy = False
         self.effects = []
 
+    def update_system(self): return self.system
+    def verify_update_companion(self, sha256):
+        if sha256 != self.value['externalFiles'][binding.APPLICATION]:
+            raise ValueError('companion identity differs')
     def running_kernel(self): return KERNEL
     def binding(self):
         return {'status': 'absent'} if self.absent else {
@@ -1018,7 +1036,7 @@ class UpdateHost(Host):
         return provider.activation.retire(self.system, value, digest, self.fixture.lock)
     def update_removal_evidence(self): return None if self.absent else self.system.deployed
     def deployment_removal_plan(self): return copy.deepcopy(self.system.deployed)
-    def deployment_remove(self, value, digest):
+    def deployment_remove(self, value, digest, *, restoration, observe):
         self.effects.append('remove-deployment')
         if provider.deployment.plan_hash(value) != digest or self.system.controller or self.system.consumer:
             raise ValueError('unsafe inverse deployment')
@@ -1027,9 +1045,10 @@ class UpdateHost(Host):
             tx = provider.activation.recovered_route_retirement(self.system)
             if tx: self.system.retire_transactions(tx)
             self.system.retire_journal(self.system.journal)
+        self.system.restore_application(restoration)
         self.absent = True
         return {'status': 'removed-exact-deployment'}
-    def update_absent(self): return self.absent
+    def update_absent(self, *, cleanup_pending=False): return self.absent
     def update_stop_socket(self, expected): self.system.stop_socket()
     def select_route(self, gpio):
         self.fixture.Tests().recovered_route(self.system)
@@ -1069,13 +1088,15 @@ class UpdateHost(Host):
 
 class RemovalHost(UpdateHost):
     """Actual inverse deployment over the existing in-memory filesystem."""
-    def __init__(self):
-        super().__init__()
+    def __init__(self, activated=False, source_commit=None, deployment_active=True, product_version=VERSION):
+        super().__init__(source_commit=source_commit, product_version=product_version)
         import check_runtime_manager as fixture
         self.files = fixture.Files()
+        self.files.binding_validator = binding.validate_for_removal
         values = {path: path.encode() for path in provider.deployment.INVENTORY}
         values.update({path: None for path in provider.deployment.JOURNALS})
         values[provider.deployment.BINDING] = self.system.raw
+        self.files.application = self.fixture.captured(deployment_active)
         self.system.deployed = provider.deployment.plan(self.files, values)
         provider.deployment.apply(self.files, self.system.deployed,
                                   provider.deployment.plan_hash(self.system.deployed))
@@ -1084,32 +1105,63 @@ class RemovalHost(UpdateHost):
         self.system.records = {}
         self.files.prune_removed_directories = lambda: None
         self.system.binding = self.system_binding
+        self.system.deployment_raw = provider.deployment.journal_bytes(self.system.deployed)
+        if activated:
+            self.system.inhibit_application()
+            planned = provider.activation.activation_plan(self.system)
+            provider.activation.ensure(self.system, planned, provider.activation.plan_digest(planned), self.fixture.lock)
+        self.files.verify_restoration = lambda capture, *, observe=None: provider.application.verify_neutral_intent(
+            capture, (observe or self.system.capture_application)())
+        self.files.quiesce = self.system.inhibit_application
+        self.files.restore_application = self.restore_application
+
+    def restore_application(self, capture, *, observe=None):
+        if self.files.restore_fails:
+            raise ValueError('restore failed')
+        def run(argv):
+            if argv[1] == 'start':
+                if self.system.inhibited:
+                    raise ValueError('service start blocked by inhibitor')
+                self.system.application_active = True
+                self.system.app['service']['MainPID'] = '123'
+        with patch.object(provider.application, 'neutral_capture', self.system.capture_application), \
+             patch.object(provider.application, 'remove_owned', side_effect=lambda *args: setattr(self.system, 'inhibited', False)), \
+             patch.object(provider.admin, 'run', side_effect=run):
+            outcome = provider.application.neutral_restore(capture, observe=observe)
+        self.files.restored = copy.deepcopy(capture)
+        return outcome
+
     def system_binding(self):
         raw = self.files.read(provider.deployment.BINDING)
         if raw is None:
             raise FileNotFoundError(provider.deployment.BINDING)
-        return raw, binding.validate(provider.admin.strict_json(raw))
+        return raw, self.files.binding_validator(provider.admin.strict_json(raw))
     def binding(self):
         raw = self.files.read(provider.deployment.BINDING)
         return {'status': 'absent'} if raw is None else {
             'status': 'valid', 'sha256': provider.admin.digest(raw),
-            'value': binding.validate(provider.admin.strict_json(raw))}
+            'value': self.files.binding_validator(provider.admin.strict_json(raw))}
     def journal(self, name):
+        if self.system.read_record(name) is not None:
+            return UpdateHost.journal(self, name)
         raw = self.files.read(str(provider.admin.STATE / name))
         return {'status': 'absent'} if raw is None else {
             'status': 'present', 'value': provider.admin.strict_json(raw)}
     def artifacts(self, unused):
         return {path: {'status': 'exact' if self.files.read(path) == path.encode() else 'absent'}
                 for path in provider.deployment.INVENTORY}
-    def activation_observation(self): return {'status': 'absent'}
+    def activation_observation(self):
+        if self.system.journal is not None:
+            return UpdateHost.activation_observation(self)
+        return {'status': 'absent'}
     update_removal_evidence = provider.Host.update_removal_evidence
     deployment_removal_plan = provider.Host.deployment_removal_plan
-    def deployment_remove(self, value, digest):
+    def deployment_remove(self, value, digest, *, restoration, observe):
         self.effects.append('remove-deployment')
         # Production facade, with system reads/locks replaced at the boundary.
         with patch.object(provider.deployment, 'mutation_lock', self.fixture.lock), \
              patch.object(provider.activation, 'Linux', return_value=self.system):
-            return provider.Host.deployment_remove(self, value, digest)
+            return provider.Host.deployment_remove(self, value, digest, restoration=restoration, observe=observe)
     update_absent = provider.Host.update_absent
 
 
@@ -1133,7 +1185,7 @@ class UpdateTests(unittest.TestCase):
             host.system.binding = lambda: (host.system.raw, binding.validate_for_removal(value))
         host.running_kernel = lambda: '6.18.60+rpt-rpi-2712'
         host.previous_kernel_update_plan = lambda b, r: provider.Host.previous_kernel_update_plan(host, b, r)
-        host.previous_kernel_remove = lambda b, r, p: provider.Host.previous_kernel_remove(host, b, r, p)
+        host.previous_kernel_remove = lambda *args: provider.Host.previous_kernel_remove(host, *args)
         host.system.deployment_raw = provider.deployment.journal_bytes(host.system.deployed)
         if activated:
             host.system.inhibited = True
@@ -1275,7 +1327,7 @@ class UpdateTests(unittest.TestCase):
     def test_update_absence_accepts_only_authenticated_passive_package_units(self):
         host = RemovalHost()
         host.files.values = {}
-        host.files.packaged_baseline = lambda: {}
+        host.files.packaged_baseline = lambda **kwargs: {}
         host.services = lambda: {name: {'load': 'loaded', 'active': 'inactive'} for name in
             ('rp1-gpclk-route-manager.socket', 'rp1-gpclk-route-manager@.service')}
         host.module = lambda name: {'status': 'absent'}
@@ -1285,7 +1337,7 @@ class UpdateTests(unittest.TestCase):
         unit = '/usr/lib/systemd/system/rp1-gpclk-route-manager.socket'
         host.files.values[unit] = b'passive packaged unit'
         self.assertFalse(host.update_absent())
-        host.files.packaged_baseline = lambda: {unit: provider.admin.digest(b'passive packaged unit')}
+        host.files.packaged_baseline = lambda **kwargs: {unit: provider.admin.digest(b'passive packaged unit')}
         self.assertTrue(host.update_absent())
         host.files.values[unit] = b'foreign modification'
         self.assertFalse(host.update_absent())
@@ -1297,6 +1349,289 @@ class UpdateTests(unittest.TestCase):
         return provider.update_request(host.value['sourceCommit'],
             provider.admin.digest(host.system.raw), host.value['artifactSetSha256'],
             provider.deployment.plan_hash(host.system.deployed))
+
+    def step(self, host, request):
+        plan = provider.update_plan(host, request)
+        return provider.update_execute(host, request, plan['planSha256'])
+
+    def test_saved_backend_and_service_intent_are_reviewed_at_update(self):
+        for backend, route, active, masked, selected in (
+                ('gpio', 'gpio4', True, False, False),
+                ('si5351', None, True, False, True),
+                ('gpio', 'gpio4', False, False, False),
+                ('si5351', None, False, True, False)):
+            with self.subTest(backend=backend, active=active, masked=masked):
+                host = RemovalHost(activated=True)
+                if selected:
+                    host.select_route(4)
+                request = self.request(host)
+                retained = provider.deployment.journal_bytes(host.system.deployed)
+                system = host.system
+                system.app = host.fixture.captured(active, masked)
+                system.application_active = active
+                system.app['companion'].update(backend=backend, route=route)
+                expected = system.capture_application()
+                reply = self.step(host, request)
+                self.assertEqual(reply['status'], 'planned')
+                self.assertEqual(provider.read_update_intent(host.files)['application'], expected)
+                self.assertEqual(host.update_removal_evidence(), json.loads(retained))
+                self.assertTrue(system.inhibited)
+                self.assertFalse(system.application_active)
+                if selected:
+                    self.assertEqual(self.step(host, request)['status'], 'planned')
+                reply = self.step(host, request)
+                self.assertEqual(reply['status'], 'prepared')
+                self.assertEqual(reply['postconditions'], {'runtimeAbsent': True, 'transmissionAuthorized': False})
+                self.assertTrue(host.update_absent())
+                self.assertIsNone(provider.read_update_intent(host.files))
+                self.assertFalse(system.inhibited)
+                current = system.capture_application()
+                self.assertEqual(current['wasActive'], active)
+                self.assertEqual(current['administratorMasked'], masked)
+                self.assertEqual(current['companion'], expected['companion'])
+                if active:
+                    self.assertNotEqual(current['service']['MainPID'], expected['service']['MainPID'])
+
+    def test_v111_is_recovery_only_and_requires_the_release_source(self):
+        host = RemovalHost(activated=True, source_commit=binding.V111_SOURCE, product_version='1.1.1')
+        with self.assertRaises(ValueError):
+            binding.validate(host.value)
+        self.assertEqual(provider.UpdatePreparationHost().update_system().binding_validator(host.value), host.value)
+        changed = copy.deepcopy(host.value)
+        changed['sourceCommit'] = 'b' * 40
+        del changed['artifactSetSha256']
+        changed['artifactSetSha256'] = binding.canonical_digest(changed)
+        with self.assertRaisesRegex(ValueError, 'unsupported predecessor'):
+            binding.validate_for_removal(changed)
+        host.select_route(4)
+        host.system.app['companion'].update(backend='si5351', route=None)
+        request = self.request(host)
+        self.assertEqual(self.step(host, request)['status'], 'planned')
+        self.assertFalse(host.system.application_active)
+        self.assertEqual(self.step(host, request)['status'], 'planned')
+        self.assertEqual(self.step(host, request)['status'], 'prepared')
+        self.assertTrue(host.system.application_active)
+        self.assertFalse(host.system.inhibited)
+
+    def test_service_started_since_deployment_is_restored(self):
+        host = RemovalHost(activated=True, deployment_active=False)
+        self.assertFalse(host.system.deployed['application']['wasActive'])
+        host.system.application_active = True
+        host.system.app['service']['MainPID'] = '99'
+        request = self.request(host)
+        self.assertEqual(self.step(host, request)['status'], 'planned')
+        self.assertEqual(self.step(host, request)['status'], 'prepared')
+        self.assertTrue(host.system.application_active)
+        self.assertFalse(host.system.inhibited)
+
+    def test_review_refuses_unsafe_intent_or_stale_backend_without_disruption(self):
+        for change, reason in (({'transmit': True}, 'neutral application intent'),
+                               ({'backend': 'other'}, 'neutral application companion'),
+                               ({'backend': 'si5351'}, 'stale update plan')):
+            with self.subTest(change=change):
+                host = RemovalHost(activated=True)
+                request = self.request(host)
+                plan = provider.update_plan(host, request)
+                host.system.app['companion'].update(change)
+                events = list(host.system.events)
+                with self.assertRaisesRegex(ValueError, reason):
+                    provider.update_execute(host, request, plan['planSha256'])
+                self.assertEqual(events, host.system.events)
+                self.assertIsNone(provider.read_update_intent(host.files))
+                self.assertTrue(host.system.application_active)
+                self.assertFalse(host.system.inhibited)
+
+    def test_known_inverse_blockers_leave_daemon_available(self):
+        for fault in ('enabled socket', 'foreign fragment', 'idle override', 'external', 'inverse'):
+            with self.subTest(fault=fault):
+                host = RemovalHost(activated=True)
+                request = self.request(host)
+                services = host.services()
+                socket = services[provider.activation.SOCKET_UNIT]
+                if fault == 'enabled socket':
+                    socket['enabled'] = 'enabled'
+                elif fault == 'foreign fragment':
+                    socket['fragment'] = '/tmp/foreign.socket'
+                elif fault == 'idle override':
+                    host.system.idle = b'foreign'
+                elif fault == 'external':
+                    host.files.external_valid = False
+                else:
+                    host.files.values[provider.deployment.LAST_DEPLOYMENT] = None
+                with patch.object(host, 'services', return_value=services), self.assertRaises(ValueError):
+                    provider.update_plan(host, request)
+                self.assertIsNone(provider.read_update_intent(host.files))
+                self.assertTrue(host.system.application_active)
+                self.assertFalse(host.system.inhibited)
+
+    def test_pending_inverse_with_originally_optional_digest_uses_checkpoint(self):
+        host = RemovalHost(source_commit=binding.V111_SOURCE, product_version='1.1.1')
+        host.system.app['companion']['backend'] = 'si5351'
+        request = provider.update_request(host.value['sourceCommit'])
+        host.files.restore_fails = True
+        with self.assertRaisesRegex(ValueError, 'restore failed'):
+            self.step(host, request)
+        self.assertIsNone(host.files.read(provider.deployment.BINDING))
+        self.assertTrue(host.system.inhibited)
+        self.assertFalse(host.system.application_active)
+        with self.assertRaisesRegex(ValueError, 'application update pending'):
+            provider.deployment.remove(host.files, host.system.deployed, provider.deployment.plan_hash(host.system.deployed))
+        host.files.restore_fails = False
+        self.assertEqual(self.step(host, request)['status'], 'prepared')
+        self.assertTrue(host.system.application_active)
+        self.assertFalse(host.system.inhibited)
+
+    def test_checkpoint_write_precedes_inhibition_and_rechecks_intent(self):
+        host = RemovalHost(activated=True)
+        request = self.request(host)
+        write = host.files.write
+        def change_after_capture(path, data):
+            write(path, data)
+            if path == provider.deployment.UPDATE_INTENT:
+                host.system.app['companion']['backend'] = 'si5351'
+        with patch.object(host.files, 'write', side_effect=change_after_capture), self.assertRaisesRegex(
+                ValueError, 'intent changed'):
+            self.step(host, request)
+        self.assertTrue(host.system.application_active)
+        self.assertFalse(host.system.inhibited)
+        self.assertEqual(provider.read_update_intent(host.files)['application']['companion']['backend'], 'rp1-gpclk')
+
+    def test_failed_final_cleanup_resumes_without_another_service_stop(self):
+        host = RemovalHost(activated=True)
+        request = self.request(host)
+        self.step(host, request)
+        with patch.object(host.files, 'prune_removed_directories', side_effect=OSError('cleanup interrupted')):
+            with self.assertRaisesRegex(OSError, 'cleanup interrupted'):
+                self.step(host, request)
+        self.assertTrue(host.system.application_active)
+        self.assertFalse(host.system.inhibited)
+        self.assertIsNone(host.update_removal_evidence())
+        self.assertIsNotNone(provider.read_update_intent(host.files))
+        before = list(host.system.events)
+        self.assertEqual(provider.update_plan(host, request)['plan']['action'], 'finish-update')
+        self.assertEqual(self.step(host, request)['status'], 'prepared')
+        self.assertIsNone(provider.read_update_intent(host.files))
+        self.assertEqual(host.system.events, before)
+        self.assertTrue(host.system.application_active)
+        self.assertFalse(host.system.inhibited)
+
+    def test_update_lock_survives_runtime_directory_retirement(self):
+        import tempfile
+        host = provider.Host()
+        with tempfile.TemporaryDirectory() as directory, patch.object(provider.admin, 'safe_directory'):
+            state = Path(directory) / 'runtime-admin'
+            state.mkdir()
+            with patch.object(provider.admin, 'STATE', state), patch.object(
+                    provider.application, 'mutation_lock', return_value=contextlib.nullcontext()) as app_lock:
+                with host.update_lock():
+                    state.rmdir()
+                    with self.assertRaises(BlockingIOError):
+                        with host.update_lock():
+                            self.fail('second updater acquired the lock during final cleanup')
+                with host.update_lock():
+                    self.assertFalse(state.exists())
+                app_lock.assert_called_once()
+
+    def test_companion_substitution_before_journal_retirement_refuses_before_capture(self):
+        host = RemovalHost(activated=True)
+        request = self.request(host)
+        self.step(host, request)
+        remove = host.deployment_remove
+        def substituted(*args, **kwargs):
+            with patch.object(host, 'verify_update_companion', side_effect=ValueError('companion replaced')), \
+                 patch.object(host.system, 'capture_application', side_effect=AssertionError('ran unverified companion')):
+                return remove(*args, **kwargs)
+        with patch.object(host, 'deployment_remove', side_effect=substituted), self.assertRaisesRegex(
+                ValueError, 'companion replaced'):
+            self.step(host, request)
+        self.assertEqual(host.system.journal['phase'], 'recovered-inhibited')
+        self.assertTrue(host.system.inhibited)
+        self.assertFalse(host.system.application_active)
+
+    def test_companion_substitution_during_inverse_refresh_keeps_inhibition(self):
+        host = RemovalHost(activated=True)
+        request = self.request(host)
+        self.step(host, request)
+        def refresh():
+            host.value['externalFiles'][binding.APPLICATION] = 'f' * 64
+        with patch.object(host.files, 'refresh', side_effect=refresh), self.assertRaisesRegex(
+                ValueError, 'companion identity differs'):
+            self.step(host, request)
+        self.assertTrue(host.system.inhibited)
+        self.assertFalse(host.system.application_active)
+        self.assertIsNotNone(provider.read_update_intent(host.files))
+
+    def test_route_recovery_keeps_manager_failure_detail(self):
+        host = UpdateHost()
+        host.select_route(4)
+        def refused(expected):
+            host.system.inhibit_application()
+            return {'status': 'error', 'error': {'message': 'controller unload failed'}}
+        with patch.object(host, 'update_route_recover', side_effect=refused), self.assertRaisesRegex(
+                ValueError, 'route recovery failed: controller unload failed'):
+            self.step(host, self.request(host))
+        self.assertTrue(host.system.inhibited)
+        self.assertFalse(host.system.application_active)
+
+    def test_orphan_inhibition_cannot_report_prepared(self):
+        host = RemovalHost()
+        request = self.request(host)
+        self.step(host, request)
+        host.system.inhibit_application()
+        with self.assertRaisesRegex(ValueError, 'absence is unproven'):
+            provider.update_plan(host, request)
+        self.assertTrue(host.system.inhibited)
+        self.assertFalse(host.system.application_active)
+
+    def test_retry_after_inhibition_preserves_intent_and_reports_service_state(self):
+        for change in (None, 'backend', 'route', 'transmit', 'config', 'mask', 'missing', 'corrupt', 'boot'):
+            with self.subTest(change=change):
+                host = RemovalHost(activated=True)
+                system = host.system
+                system.app['companion']['backend'] = 'gpio'
+                request = self.request(host)
+                approved = provider.update_plan(host, request)['planSha256']
+                system.fail = 'inhibit-after'
+                with self.assertRaisesRegex(ValueError, 'interrupted after service stop'):
+                    provider.update_execute(host, request, approved)
+                saved = host.files.read(provider.deployment.UPDATE_INTENT)
+                self.assertTrue(json.loads(saved)['intent']['application']['wasActive'])
+                self.assertEqual(system.journal['phase'], 'rollback-failed')
+                self.assertFalse(system.application_active)
+                self.assertTrue(system.inhibited)
+                # A new facade has no process-local restoration intent.
+                retry = RemovalHost()
+                retry.system, retry.files = system, host.files
+                system.fail = None
+                system.binding = retry.system_binding
+                if change is None:
+                    self.assertEqual(self.step(retry, request)['status'], 'planned')
+                    self.assertEqual(self.step(retry, request)['status'], 'prepared')
+                    self.assertTrue(system.application_active)
+                    self.assertFalse(system.inhibited)
+                    self.assertEqual(system.app['companion']['backend'], 'gpio')
+                    continue
+                if change == 'missing':
+                    retry.files.values.pop(provider.deployment.UPDATE_INTENT)
+                elif change == 'corrupt':
+                    retry.files.values[provider.deployment.UPDATE_INTENT] = saved.replace(b'"wasActive":true', b'"wasActive":false')
+                elif change == 'boot':
+                    system.boot_id = '00000000-0000-0000-0000-000000000099'
+                elif change == 'mask':
+                    system.app = host.fixture.captured(False, True)
+                else:
+                    system.app['companion'][change] = {'backend': 'si5351', 'route': 'gpio20',
+                        'transmit': True, 'config': 'changed-generation'}[change]
+                before = retry.files.read(provider.deployment.UPDATE_INTENT)
+                argv = ['runtime_provider.py', 'update-plan', '--source-commit', request['sourceCommit'],
+                    '--binding-sha256', request['bindingSha256'], '--artifact-set-sha256', request['artifactSetSha256'],
+                    '--deployment-sha256', request['deploymentPlanSha256']]
+                with patch.object(sys, 'argv', argv), self.assertRaisesRegex(ValueError,
+                        r'.+\. wsprrypi.service is stopped and remains inhibited'):
+                    provider.main(retry)
+                self.assertEqual(retry.files.read(provider.deployment.UPDATE_INTENT), before)
+                self.assertFalse(system.application_active)
+                self.assertTrue(system.inhibited)
 
     def test_neutral_and_completed_removal_sequences(self):
         for removed in (False, True):
@@ -1448,7 +1783,7 @@ class UpdateTests(unittest.TestCase):
     def test_inverse_deployment_retries_every_durable_interruption(self):
         # Includes provider source, binding, unit-file self-removal and both
         # sides of the last-deployment/pending barrier transition.
-        for offset in range(1, len(provider.deployment.DESTINATIONS) + 4):
+        for offset in range(1, len(provider.deployment.DESTINATIONS) + 6):
             with self.subTest(write=offset):
                 host = RemovalHost(); request = self.request(host)
                 plan = provider.update_plan(host, request)

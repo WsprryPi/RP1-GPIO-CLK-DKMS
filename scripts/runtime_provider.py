@@ -12,6 +12,7 @@ import sys
 sys.dont_write_bytecode = True
 import argparse
 import contextlib
+import fcntl
 import grp
 import json
 import os
@@ -23,6 +24,7 @@ import sys
 import uuid
 
 import runtime_binding
+import runtime_application as application
 import runtime_activation as activation
 import runtime_controller_admin as admin
 import runtime_deployment as deployment
@@ -224,7 +226,7 @@ class Host:
     def deployment_removal_plan(self):
         return deployment.removal_plan(self.files)
 
-    def deployment_remove(self, value, approved):
+    def deployment_remove(self, value, approved, *, restoration=None, observe=None):
         with deployment.mutation_lock():
             # Neutral-activation recovery deliberately leaves an exact,
             # inhibited terminal journal after the deployment was published.
@@ -233,8 +235,11 @@ class Host:
             if (deployment.plan_hash(value) != approved or
                     deployment.removal_plan(self.files) != value):
                 raise ValueError('reviewed deployment removal plan changed before mutation')
-            self.files.verify_restoration(value['application'])
-            system = activation.Linux()
+            if restoration is None:
+                deployment.require_no_update(self.files)
+            expected = value['application'] if restoration is None else restoration
+            self.files.verify_restoration(expected, observe=observe)
+            system = self.update_system()
             journal = system.read_record(activation.JOURNAL)
             transactions = None
             if journal is not None and journal.get('phase') == 'recovered-inhibited':
@@ -267,7 +272,7 @@ class Host:
                     transactions = activation.recovered_route_retirement(system)
                     if transactions is not None:
                         system.retire_transactions(transactions)
-            deployment.remove(self.files, value, approved)
+            deployment.remove(self.files, value, approved, restoration=restoration, observe=observe)
         self.files.prune_removed_directories()
         return {'status': 'removed-exact-deployment'}
 
@@ -279,7 +284,7 @@ class Host:
 
     def activation_observation(self):
         try:
-            return {'status': 'observed', 'value': activation.observe(activation.Linux())}
+            return {'status': 'observed', 'value': activation.observe(self.update_system())}
         except FileNotFoundError:
             return ({'status': 'absent'} if self.binding().get('status') == 'absent'
                     else record_error('activation provenance or prerequisite is absent'))
@@ -293,20 +298,40 @@ class Host:
         return activation.ensure(activation.Linux(), value, approved)
 
     def activation_recovery_plan(self):
-        return activation.recovery_plan(activation.Linux())
+        return activation.recovery_plan(self.update_system())
 
     def activation_recover(self, value, approved):
-        return activation.ensure_recovery(activation.Linux(), value, approved)
+        return activation.ensure_recovery(self.update_system(), value, approved)
 
     def activation_retirement_plan(self):
-        return activation.retirement_plan(activation.Linux())
+        return activation.retirement_plan(self.update_system())
 
     def activation_retire(self, value, approved):
-        return activation.retire(activation.Linux(), value, approved)
+        return activation.retire(self.update_system(), value, approved)
 
+    @contextlib.contextmanager
     def update_lock(self):
-        import runtime_application
-        return runtime_application.mutation_lock()
+        # Inverse deployment prunes runtime-admin and its lock inodes. Keep
+        # update executors serialized across that boundary and on cleanup retry.
+        parent = admin.STATE.parent
+        admin.safe_directory(parent)
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            application_lock = application.mutation_lock() if admin.STATE.exists() else contextlib.nullcontext()
+            with application_lock:
+                yield
+        finally:
+            os.close(directory)
+
+    def update_system(self):
+        return activation.Linux()
+
+    def verify_update_companion(self, sha256):
+        admin.safe_directory(application.HELPER.parent)
+        self.update_system().trusted_file(application.HELPER, 0o755)
+        if admin.digest(admin.read_regular(application.HELPER, 4*1024*1024)) != sha256:
+            raise ValueError('update application companion identity changed')
 
     def running_kernel(self):
         return os.uname().release
@@ -316,11 +341,12 @@ class Host:
         return runtime_manager.dispatch({'schemaVersion': 1, 'operation': 'recover',
             'execute': True, 'requestId': str(uuid.uuid4()),
             'actor': 'runtime-provider-update'}, mutation_lock=contextlib.nullcontext,
+            factory=lambda: admin.Linux(wait_for_lock=True, binding_validator=runtime_binding.validate_for_update),
             expected_recovery=expected)
 
     def update_stop_socket(self, expected):
         with deployment.mutation_lock():
-            system = activation.Linux()
+            system = self.update_system()
             observed = activation.observe(system)
             if observed != expected:
                 raise ValueError('socket retirement observation changed')
@@ -375,37 +401,12 @@ class Host:
 
     def previous_kernel_update_plan(self, binding, retained):
         """Prove inactive, attributable old-kernel state without enabling it."""
-        if retained is None:
-            raise ValueError('previous-kernel removal requires retained inverse deployment')
-        deployment.journal_bytes(retained)
-        raw = deployment.decode(retained['files'][deployment.BINDING]['after'])
-        if admin.strict_json(raw) != binding['value'] or admin.digest(raw) != binding['sha256']:
-            raise ValueError('previous-kernel inverse binding differs')
-        for path, expected in binding['value']['files'].items():
-            payload = deployment.decode(retained['files'][path]['after'])
-            if payload is None or admin.digest(payload) != expected:
-                raise ValueError('previous-kernel inverse payload differs: ' + path)
-        if any(deployment.decode(retained['files'][path]['after']) is not None
-               for path in deployment.JOURNALS):
-            raise ValueError('previous-kernel inverse contains runtime journals')
+        deployment.validate_update_inverse(retained, binding)
         files = deployment.PreviousKernelRemovalFiles()
         files.preflight_removal()
         files.verify_external(binding['value'])
         system = activation.PreviousKernelRetirement()
-        capture = system.capture_application()
-        import runtime_application
-        runtime_application.validate_neutral_capture(capture, require_backend=True)
         pending = deployment.existing_deployment_state(files)
-        original = retained['application']
-        if 'backend' not in original['companion']:
-            if (pending is not None or system.inhibitor() or
-                    original['wasActive'] != capture['wasActive'] or
-                    original['administratorMasked'] != capture['administratorMasked'] or
-                    original['companion'] != {key: capture['companion'][key]
-                                              for key in original['companion']}):
-                raise ValueError('previous-kernel legacy restoration intent is unproven')
-        else:
-            runtime_application.verify_neutral_intent(original, capture)
         journal = system.read_record(activation.JOURNAL)
         if journal is not None:
             if pending is not None:
@@ -423,22 +424,19 @@ class Host:
             observed[path] = None if current is None else admin.digest(current)
         return 'remove-previous-kernel-deployment', {
             'deployment': retained, 'files': observed, 'bootId': system.boot(),
-            'application': capture, 'kernel': self.running_kernel()}
+            'kernel': self.running_kernel()}
 
-    def previous_kernel_remove(self, binding, retained, reviewed):
+    def previous_kernel_remove(self, binding, retained, reviewed, restoration, observe):
         with deployment.mutation_lock():
             action, current = self.previous_kernel_update_plan(binding, retained)
             if action != 'remove-previous-kernel-deployment' or current != reviewed:
                 raise ValueError('previous-kernel removal changed since review')
             files = deployment.PreviousKernelRemovalFiles()
-            restoration = retained['application']
-            if 'backend' not in restoration['companion']:
-                restoration = current['application']
-            deployment.remove(files, retained, deployment.plan_hash(retained), restoration=restoration)
+            deployment.remove(files, retained, deployment.plan_hash(retained), restoration=restoration, observe=observe)
         files.prune_removed_directories()
 
-    def update_absent(self):
-        baseline = self.files.packaged_baseline()
+    def update_absent(self, *, cleanup_pending=False):
+        baseline = self.files.packaged_baseline(cleanup_pending=cleanup_pending)
         services = self.services()
         manager_units = ('rp1-gpclk-route-manager.socket',
                          'rp1-gpclk-route-manager@.service')
@@ -448,7 +446,7 @@ class Host:
         runtime_absent = all((data := self.files.read(path)) is None or
                     (path in baseline and admin.digest(data) == baseline[path])
                     for path in deployment.DESTINATIONS)
-        return (inactive_units and runtime_absent
+        return (inactive_units and runtime_absent and not self.update_system().inhibitor()
             and self.files.read(deployment.LAST_DEPLOYMENT) is None
             and self.files.read(str(admin.STATE / 'deployment-pending.json')) is None
             and all(self.module(name)['status'] == 'absent' for name in
@@ -458,6 +456,11 @@ class Host:
 
 
 class UpdatePreparationHost(Host):
+    def update_system(self):
+        system = activation.Linux()
+        system.binding_validator = runtime_binding.validate_for_update
+        return system
+
     binding_validator = staticmethod(runtime_binding.validate_for_removal)
 
     def __init__(self):
@@ -477,11 +480,93 @@ def update_request(source, binding=None, artifacts=None, deployed=None):
             'artifactSetSha256': artifacts, 'deploymentPlanSha256': deployed}
 
 
+def read_update_intent(files):
+    raw = files.read(deployment.UPDATE_INTENT)
+    if raw is None:
+        return None
+    record = admin.strict_json(raw)
+    if (not isinstance(record, dict) or set(record) != {'intent', 'sha256'} or
+            not isinstance(record['intent'], dict) or canonical_digest(record['intent']) != record['sha256']):
+        raise ValueError('invalid application update checkpoint')
+    intent = record['intent']
+    fields = {'version', 'identity', 'bootId', 'deploymentSha256', 'companionSha256',
+              'serviceFragment', 'application'}
+    if (set(intent) != fields or type(intent['version']) is not int or intent['version'] != 1 or
+            any(not isinstance(intent[key], str) or not re.fullmatch('[0-9a-f]{64}', intent[key])
+                for key in ('deploymentSha256', 'companionSha256'))):
+        raise ValueError('invalid application update checkpoint fields')
+    application.validate_neutral_capture(intent['application'], require_backend=True)
+    return intent
+
+
+def capture_update_service(host, companion, saved):
+    system = host.update_system()
+    service = system.service(activation.APPLICATION_UNIT)
+    if not activation.stable_application_service(service):
+        raise ValueError('update requires a stable attributable application service')
+    host.verify_update_companion(companion)
+    current = application.validate_neutral_capture(system.capture_application(), require_backend=True)
+    if current['service'] != {'LoadState': service['load'], 'ActiveState': service['active'],
+            'UnitFileState': service['enabled'], 'MainPID': service['MainPID']}:
+        raise ValueError('application service changed during update review')
+    if saved is not None and (service['fragment'] != saved['serviceFragment'] or
+            service['enabled'] != saved['application']['service']['UnitFileState']):
+        raise ValueError('application service identity changed since update review')
+    return current, service['fragment']
+
+
+def update_application(host, request, binding, retained, pending, saved):
+    """Return the original, authenticated application intent for this update."""
+    system = host.update_system()
+    boot = system.boot()
+    finishing = retained is None
+    if saved is not None and (saved['identity'] != request or saved['bootId'] != boot or
+            request['deploymentPlanSha256'] not in (None, saved['deploymentSha256'])):
+        raise ValueError('application update checkpoint identity differs')
+    if not finishing:
+        deployment.validate_update_inverse(retained, binding)
+        inverse = deployment.plan_hash(retained)
+        companion = binding['value']['externalFiles'][runtime_binding.APPLICATION]
+        if saved is not None and (saved['deploymentSha256'] != inverse or saved['companionSha256'] != companion):
+            raise ValueError('application update checkpoint differs from deployment')
+    elif saved is None:
+        raise ValueError('update lacks a retained inverse deployment')
+    else:
+        companion = saved['companionSha256']
+    inhibited = system.inhibitor()
+    if saved is None and (inhibited or pending):
+        raise ValueError('interrupted preparation lacks pre-inhibition application evidence')
+    current, fragment = capture_update_service(host, companion, saved)
+    if saved is None:
+        original = retained['application']
+        if 'backend' not in original['companion'] and (
+                original['wasActive'] != current['wasActive'] or
+                original['administratorMasked'] != current['administratorMasked'] or
+                any(current['companion'][key] != value for key, value in original['companion'].items())):
+            raise ValueError('legacy restoration intent is unproven')
+        return {'version': 1, 'identity': request, 'bootId': boot, 'deploymentSha256': inverse,
+                'companionSha256': companion, 'serviceFragment': fragment, 'application': current}
+    expected = saved['application']
+    application.verify_neutral_intent(expected, current)
+    if finishing:
+        if inhibited or expected['wasActive'] != current['wasActive']:
+            raise ValueError('update service restoration is incomplete')
+    elif inhibited and current['wasActive'] and current != expected:
+        raise ValueError('application restarted behind update inhibition')
+    # The inhibitor can already be gone during an interrupted service start,
+    # but only after publication has retired the last-deployment record.
+    elif (not inhibited and current != expected and
+            not (pending and host.files.read(deployment.LAST_DEPLOYMENT) is None)):
+        raise ValueError('application service changed since update review')
+    return saved
+
+
 def update_plan(host, request):
     """Provider-private decisions behind a stable consumer envelope."""
     result, _ = inspect(host)
     binding = result['identities']['installedBinding']
     retained = host.update_removal_evidence()
+    saved = read_update_intent(host.files)
     action, detail = 'prepared', None
     if (retained is not None and request['deploymentPlanSha256'] is not None and
             deployment.plan_hash(retained) != request['deploymentPlanSha256']):
@@ -489,7 +574,11 @@ def update_plan(host, request):
     pending = result['journals']['deployment-pending.json'].get('status') == 'present'
     if binding.get('status') == 'absent' or pending:
         if retained is None:
-            if not host.update_absent():
+            if saved is not None:
+                if not host.update_absent(cleanup_pending=True):
+                    raise ValueError('runtime absence is unproven before update cleanup')
+                action = 'finish-update'
+            elif not host.update_absent():
                 raise ValueError('runtime absence is unproven')
         else:
             deployment.journal_bytes(retained)
@@ -500,8 +589,8 @@ def update_plan(host, request):
                     binding.get('sha256') != admin.digest(raw)):
                 raise ValueError('interrupted removal binding differs from retained inverse')
             binding = {'status': 'valid', 'value': old, 'sha256': admin.digest(raw)}
-            if (request['deploymentPlanSha256'] is None or
-                    deployment.plan_hash(retained) != request['deploymentPlanSha256']):
+            reviewed_inverse = request['deploymentPlanSha256'] or (saved or {}).get('deploymentSha256')
+            if deployment.plan_hash(retained) != reviewed_inverse:
                 raise ValueError('interrupted removal lacks exact deployment identity')
             # The inverse deployment validates every remaining byte against the
             # retained before/after pair and refuses changed external artifacts.
@@ -517,7 +606,7 @@ def update_plan(host, request):
             raise ValueError('update installation identity mismatch')
         if value['kernel'] != host.running_kernel():
             action, detail = host.previous_kernel_update_plan(binding, retained)
-        elif value['productVersion'] != runtime_binding.PRODUCT_VERSION:
+        elif value['productVersion'] == '1.0.0':
             action, detail = 'prepare-predecessor', host.predecessor_call(request, 'update-plan')
         elif action != 'remove-deployment':
             if (not result['artifacts'] or any(item.get('status') != 'exact'
@@ -568,12 +657,35 @@ def update_plan(host, request):
                         action, detail = 'remove-deployment', host.deployment_removal_plan()
                     else:
                         raise ValueError('update refuses an unowned manager socket')
-    elif action != 'prepared':
+    elif action not in ('prepared', 'finish-update'):
         raise ValueError('update requires an attributable provider binding')
     elif binding.get('status') != 'absent':
         raise ValueError('update binding is invalid')
+    intent = None
+    if action not in ('prepared', 'prepare-predecessor'):
+        if retained is not None and not pending:
+            # Recovery can stop a socket. It cannot undo enablement or replace
+            # a substituted unit fragment to make inverse deployment eligible.
+            for unit, fragment in deployment.REMOVAL_UNITS.items():
+                if not deployment.removable_unit(result['services'].get(unit, {}), fragment):
+                    raise ValueError('unremovable runtime unit blocks update: ' + unit)
+        observation = host.update_system()
+        app_record = result['journals']['application.json'].get('value')
+        if app_record is not None:
+            application.validate_journal(app_record)
+        observation.retirement_idle(app_record)
+        activation_phase = result['journals']['activation.json'].get('value', {}).get('phase')
+        if activation_phase == 'recovered-inhibited' and not observation.inhibitor():
+            raise ValueError('recovered activation lacks owned application inhibition')
+        if action == 'remove-deployment':
+            host.files.preflight_removal()
+        if binding.get('status') == 'valid' and binding['value']['kernel'] == host.running_kernel():
+            host.files.verify_external(binding['value'])
+        intent = update_application(host, request, binding, retained, pending, saved)
+    elif saved is not None:
+        raise ValueError('unresolved application update checkpoint')
     plan = {'version': 1, 'goal': 'prepare-application-update', 'identity': request,
-            'action': action, 'evidence': detail,
+            'action': action, 'evidence': detail, 'applicationUpdate': intent,
             'observationSha256': canonical_digest(result)}
     return {'schemaVersion': 1, 'contract': UPDATE_CONTRACT, 'operation': 'update-plan',
             'identity': request, 'status': 'prepared' if action == 'prepared' else 'planned',
@@ -632,10 +744,21 @@ def update_execute(host, request, approved):
             raise ValueError('stale update plan; inspect and plan again before mutation')
         selected = reviewed['plan']
         action, detail = selected['action'], selected['evidence']
+        intent = selected['applicationUpdate']
+        if intent is not None and read_update_intent(host.files) is None:
+            record = {'intent': intent, 'sha256': canonical_digest(intent)}
+            host.files.write(deployment.UPDATE_INTENT, activation.canonical(record) + b'\n')
+            if update_plan(host, request) != reviewed:
+                raise ValueError('update plan changed before first effect')
+        def observe_restoration():
+            current, _ = capture_update_service(host, intent['companionSha256'], intent)
+            return current
+
         if action == 'recover-route':
             reply = host.update_route_recover(detail)
             if reply.get('status') != 'recovered-inhibited':
-                raise ValueError('route recovery failed; preserve evidence and re-plan')
+                reason = reply.get('error', {}).get('message', 'unknown recovery outcome')
+                raise ValueError(f'route recovery failed: {reason}')
         elif action == 'recover-activation':
             host.activation_recover(detail, activation.plan_digest(detail))
         elif action == 'retire-activation':
@@ -650,14 +773,24 @@ def update_execute(host, request, approved):
                 detail['deployment']['files'][deployment.BINDING]['after'])))
             old = {'value': value, 'sha256': admin.digest(deployment.decode(
                 detail['deployment']['files'][deployment.BINDING]['after']))}
-            host.previous_kernel_remove(old, detail['deployment'], detail)
+            host.previous_kernel_remove(old, detail['deployment'], detail, intent['application'], observe_restoration)
         elif action == 'remove-deployment':
-            host.deployment_remove(detail, deployment.plan_hash(detail))
+            host.deployment_remove(detail, deployment.plan_hash(detail), restoration=intent['application'],
+                                   observe=observe_restoration)
+        elif action == 'finish-update':
+            host.files.prune_removed_directories()
         elif action != 'prepared':
             raise ValueError('unsupported update action')
         # Re-plan, rather than trusting a primitive's exit code. The next public
         # result proves whether preparation is complete or another step remains.
         following = update_plan(host, request)
+        if intent != following['plan']['applicationUpdate']:
+            raise ValueError('application checkpoint changed during update')
+        if following['plan']['action'] == 'finish-update':
+            if not host.update_absent():
+                raise ValueError('runtime absence is unproven after restoration')
+            host.files.write(deployment.UPDATE_INTENT, None)
+            following = update_plan(host, request)
         if following['planSha256'] == approved and action != 'prepared':
             raise ValueError('update did not advance; no effect will be retried')
         return {'schemaVersion': 1, 'contract': UPDATE_CONTRACT,
@@ -749,8 +882,9 @@ def classify(result, activation_recovery_plan=None):
         conflicts.append('deployment-or-runtime-journal-invalid')
     if activation_observation.get('status') == 'error':
         conflicts.append('activation-evidence-invalid')
+    module_version = binding['value']['productVersion'] if binding.get('status') == 'valid' else runtime_binding.PRODUCT_VERSION
     for name, value in modules.items():
-        if value.get('status') == 'loaded' and value.get('version') != runtime_binding.PRODUCT_VERSION:
+        if value.get('status') == 'loaded' and value.get('version') != module_version:
             conflicts.append('mixed-module-version:'+name)
         if value.get('status') == 'loaded' and binding.get('status') == 'valid':
             field = 'controllerNoteSha256' if name == 'rp1_route_controller' else 'consumerNoteSha256'
@@ -1045,8 +1179,23 @@ def main(host=None):
             raise ValueError('update preparation accepts no bundle or route selection')
         request = update_request(args.source_commit, args.binding_sha256,
                                  args.artifact_set_sha256, args.deployment_sha256)
-        emit(update_plan(host, request) if args.operation == 'update-plan' else
-             update_execute(host, request, args.plan_sha256))
+        try:
+            result = (update_plan(host, request) if args.operation == 'update-plan' else
+                      update_execute(host, request, args.plan_sha256))
+        except (ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError) as error:
+            detail = str(error)
+            try:
+                system = host.update_system()
+                inhibited = system.inhibitor()
+                state = system.service(activation.APPLICATION_UNIT)['active']
+                if inhibited and state in ('inactive', 'failed'):
+                    detail += '. wsprrypi.service is stopped and remains inhibited'
+                elif not inhibited and state == 'active':
+                    detail += '. wsprrypi.service is running without the provider inhibitor'
+            except (ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError):
+                pass  # Preserve the underlying failure when the service observation fails.
+            raise ValueError(detail) from error
+        emit(result)
         return 0
     if args.operation in ('plan', 'ensure') and args.bundle is None:
         raise ValueError('--bundle is required')
@@ -1194,12 +1343,16 @@ def main(host=None):
     return 0 if reply.get('status') != 'error' else 12
 
 
-if __name__ == '__main__':
+def cli(host=None):
     try:
-        raise SystemExit(main())
+        return main(host)
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
         print('STOP: '+str(error), file=sys.stderr)
         emit({'schemaVersion': SCHEMA_VERSION, 'contract': CONTRACT,
               'result': 'conflict', 'state': 'conflict', 'compatible': False,
               'eligible': False, 'error': {'code': 'fail-closed', 'detail': str(error)}})
-        raise SystemExit(EXIT['conflict'])
+        return EXIT['conflict']
+
+
+if __name__ == '__main__':
+    raise SystemExit(cli())
