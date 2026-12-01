@@ -1749,6 +1749,11 @@ def recover_and_remove_owned_runtime(
         require(completed.get("planSha256") == digest, "runtime update result does not match reviewed plan")
         if completed["status"] == "prepared":
             remove_empty_runtime_dropin()
+            if completed.get("applicationOutcome") in ("kept-stopped", "administrator-masked"):
+                print("Recovered interrupted RP1 preparation. The owned inhibitor was removed, "
+                      "the previous WsprryPi service remains stopped, and no RP1 route is active.")
+                if completed["applicationOutcome"] == "administrator-masked":
+                    print("The administrator service mask remains effective.")
             return
     raise ContractError("runtime update exceeded its bounded steps; preserve evidence and re-plan")
 

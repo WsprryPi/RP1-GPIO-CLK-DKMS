@@ -1165,6 +1165,28 @@ class RemovalHost(UpdateHost):
     update_absent = provider.Host.update_absent
 
 
+def interrupted_v111_update(host=None):
+    """A synthetic same-boot recovery chain with the reported wspr5 settings."""
+    if host is None:
+        host = RemovalHost(activated=True, source_commit=binding.V111_SOURCE, product_version='1.1.1')
+    host.select_route(4)
+    prior = copy.deepcopy(host.system.records['application.json'])
+    host.update_route_recover(None)
+    system = host.system
+    system.records['application.json'] = dict(prior, phase='route-recovered')
+    manager = system.records['manager.json']
+    request = dict(schemaVersion=1, operation='recover', execute=True,
+                   actor=manager['actor'], requestId=manager['requestId'])
+    manager['fingerprint'] = provider.admin.digest(json.dumps(request, sort_keys=True).encode())
+    manager['response']['state'].update(application=prior, profile='runtime', activeRoute=None,
+        outputEnabled=False, applicationInhibited=True, applicationRestoration=True)
+    reviewed = host.activation_recovery_plan()
+    host.activation_recover(reviewed, provider.activation.plan_digest(reviewed))
+    system.app['companion'].update(backend='gpio', route='gpio4', transmit=False)
+    host.effects.clear()
+    return host
+
+
 class UpdateTests(unittest.TestCase):
     @contextlib.contextmanager
     def previous_kernel_host(self, activated=False, predecessor=False):
@@ -1353,6 +1375,98 @@ class UpdateTests(unittest.TestCase):
     def step(self, host, request):
         plan = provider.update_plan(host, request)
         return provider.update_execute(host, request, plan['planSha256'])
+
+    def test_interrupted_v111_requires_complete_owned_recovery_chain(self):
+        for change in ('missing-application', 'missing-manager', 'missing-route', 'activation',
+                       'boot', 'session', 'request', 'capture', 'output', 'inhibition', 'idle'):
+            with self.subTest(change=change):
+                host = interrupted_v111_update()
+                system = host.system
+                records = system.records
+                manager = records['manager.json']
+                evidence = provider.activation.interrupted_update_evidence(system)
+                self.assertEqual(set(evidence), {*provider.activation.RETIREMENT_TRANSACTIONS,
+                                                 'activation.json'})
+                if change.startswith('missing-'):
+                    name = change.removeprefix('missing-')
+                    records.pop(('transaction' if name == 'route' else name) + '.json')
+                elif change == 'activation':
+                    system.journal['error'] = 'incomplete recovery'
+                elif change == 'boot':
+                    manager['boot'] = '00000000-0000-0000-0000-000000000099'
+                elif change == 'session':
+                    records['application.json']['controller']['session'] += 1
+                elif change == 'request':
+                    manager['requestId'] = 'different-recovery'
+                elif change == 'capture':
+                    manager['response']['state']['application']['token'] = system.boot_id
+                elif change == 'output':
+                    manager['response']['state']['outputEnabled'] = True
+                elif change == 'inhibition':
+                    system.inhibited = False
+                elif change == 'idle':
+                    system.idle = b'unretired idle override'
+                before = copy.deepcopy((records, system.journal, host.files.values))
+                with self.assertRaises(ValueError):
+                    provider.update_plan(host, self.request(host))
+                self.assertEqual((records, system.journal, host.files.values), before)
+                self.assertEqual(host.effects, [])
+
+    def test_interrupted_v111_each_durable_write_resumes_without_service_effects(self):
+        probe = interrupted_v111_update()
+        initial_writes = probe.files.count
+        self.step(probe, self.request(probe))
+        for offset in range(1, probe.files.count - initial_writes + 1):
+            with self.subTest(write=offset):
+                host = interrupted_v111_update()
+                request = self.request(host)
+                companion = copy.deepcopy(host.system.app['companion'])
+                host.system.events.clear()
+                host.files.crash = host.files.count + offset
+                with self.assertRaisesRegex(OSError, 'durable write'):
+                    self.step(host, request)
+                retry = RemovalHost(source_commit=binding.V111_SOURCE, product_version='1.1.1')
+                retry.system, retry.files = host.system, host.files
+                retry.system.binding = retry.system_binding
+                retry.files.restore_application = retry.restore_application
+                result = self.step(retry, request)
+                self.assertEqual(result['postconditions'], {'runtimeAbsent': True, 'transmissionAuthorized': False})
+                self.assertTrue(retry.update_absent())
+                self.assertIsNone(provider.read_update_intent(retry.files))
+                self.assertFalse(retry.system.inhibited)
+                self.assertFalse(retry.system.application_active)
+                self.assertEqual(companion, retry.system.capture_application()['companion'])
+                self.assertNotIn('inhibit-application', retry.system.events)
+                self.assertFalse(retry.system.controller or retry.system.consumer)
+
+    def test_interrupted_v111_rechecks_checkpoint_and_ordered_retirement(self):
+        names = (*provider.activation.RETIREMENT_TRANSACTIONS, 'activation.json')
+        for count in range(len(names) + 1):
+            for drift in (False, True):
+                with self.subTest(retired=count, drift=drift):
+                    host = interrupted_v111_update()
+                    request = self.request(host)
+                    saved = provider.update_plan(host, request)['plan']['applicationUpdate']
+                    host.files.write(provider.deployment.UPDATE_INTENT, provider.activation.canonical(
+                        {'intent': saved, 'sha256': provider.canonical_digest(saved)}))
+                    for name in names[:count]:
+                        if name == 'activation.json':
+                            host.system.retire_journal(host.system.journal)
+                        else:
+                            del host.system.records[name]
+                    if drift:
+                        if count < 3:
+                            host.system.journal['requestId'] = host.system.boot_id
+                        elif count == 3:
+                            host.system.app['companion']['backend'] = 'si5351'
+                        else:
+                            host.system.inhibited = False
+                        with self.assertRaises(ValueError):
+                            self.step(host, request)
+                        self.assertFalse(host.effects)
+                        self.assertEqual(provider.read_update_intent(host.files), saved)
+                    else:
+                        self.assertEqual(self.step(host, request)['applicationOutcome'], 'kept-stopped')
 
     def test_saved_backend_and_service_intent_are_reviewed_at_update(self):
         for backend, route, active, masked, selected in (

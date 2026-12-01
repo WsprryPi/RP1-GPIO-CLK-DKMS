@@ -509,7 +509,7 @@ def validate_update_inverse(retained, binding):
         raise ValueError('update inverse contains runtime journals')
 
 
-def apply(files, value, approved, recover=False, retain_barrier=False):
+def apply(files, value, approved, recover=False, retain_barrier=False, verify_inhibited=None):
     if not retain_barrier:
         require_no_update(files)
     encoded = journal_bytes(value)
@@ -536,7 +536,10 @@ def apply(files, value, approved, recover=False, retain_barrier=False):
         raise ValueError('another deployment requires recovery')
     files.preflight()
     files.write(pending, encoded)
-    files.quiesce()
+    if verify_inhibited is None:
+        files.quiesce()
+    else:
+        verify_inhibited()
     files.verify_external(binding)
     # Quiescence can take time. Revalidate the complete reviewed baseline after
     # it and before the first publication; a changed byte retains the pending
@@ -558,7 +561,7 @@ def apply(files, value, approved, recover=False, retain_barrier=False):
         files.write(pending, None)
 
 
-def remove(files, value, approved, *, restoration=None, observe=None):
+def remove(files, value, approved, *, restoration=None, observe=None, verify_inhibited=None):
     if plan_hash(value) != approved or removal_plan(files) != value:
         raise ValueError('reviewed deployment removal plan changed before mutation')
     if restoration is None:
@@ -566,7 +569,16 @@ def remove(files, value, approved, *, restoration=None, observe=None):
         restoration = value['application']
     files.verify_restoration(restoration, observe=observe)
     files.preflight_removal()
-    apply(files, value, approved, recover=True, retain_barrier=True)
+    if verify_inhibited is not None and files.read(LAST_DEPLOYMENT) is None:
+        # The exact pending inverse survived publication. It may also have
+        # released the inhibitor. Verify every restored byte before finishing.
+        for path, record in value['files'].items():
+            if files.read(path) != decode(record['before']):
+                raise ValueError('published inverse destination differs: ' + path)
+        binding = admin.strict_json(decode(value['files'][BINDING]['after']))
+        files.verify_external(binding)
+    else:
+        apply(files, value, approved, recover=True, retain_barrier=True, verify_inhibited=verify_inhibited)
     try:
         files.restore_application(restoration, observe=observe)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
