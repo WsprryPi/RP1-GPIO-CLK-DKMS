@@ -76,11 +76,22 @@ def validate(binding, *, product_version=PRODUCT_VERSION):
     return binding
 
 
+V111_SOURCE = '90f206afd7aaa59411cba40688f0178db8cfe256'
+
+
+def validate_for_update(binding):
+    """Bindings the incoming same-kernel recovery implementation understands."""
+    if (isinstance(binding, dict) and binding.get('productVersion') == '1.1.1'
+            and binding.get('sourceCommit') == V111_SOURCE):
+        return validate(binding, product_version='1.1.1')
+    if not isinstance(binding, dict) or binding.get('productVersion') != PRODUCT_VERSION:
+        raise ValueError('unsupported predecessor runtime identity')
+    return validate(binding)
+
+
 def validate_for_removal(binding):
     """Explicit predecessor support for recovery, never current readiness."""
     product = binding.get('productVersion') if isinstance(binding, dict) else None
-    if product == PRODUCT_VERSION:
-        return validate(binding)
-    if product != '1.0.0' or binding.get('sourceCommit') != 'e17d710499e8c7c630d2eda6adececd7f6b797f5':
-        raise ValueError('unsupported predecessor runtime identity')
-    return validate(binding, product_version='1.0.0')
+    if product == '1.0.0' and binding.get('sourceCommit') == 'e17d710499e8c7c630d2eda6adececd7f6b797f5':
+        return validate(binding, product_version=product)
+    return validate_for_update(binding)

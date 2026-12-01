@@ -27,6 +27,8 @@ Filesystem deployment captures the service state and the WsprryPi companion’s 
 
 The runtime manager keeps `ProtectSystem=strict` and permits its WsprryPi companion to open the existing `/var/lib/wsprrypi/application-state` directory for writes. The stopped companion needs this access even when the selected route already matches. The unit does not create the directory or derive a writable path from the companion response.
 
+For [update preparation](runtime-update.md), the provider captures current service and companion intent before the first disruptive step. The captured backend may differ from the one recorded at deployment. Each retry verifies the original update intent through final restoration.
+
 Before releasing its inhibitor, the provider reobserves the companion and administrator mask and checks them against the captured intent. A service that was active must restart with a positive PID. A stopped service stays stopped, and an administrator mask stays in place. The same intent must still hold after restoration. Activation and inverse deployment retain recovery evidence and re-establish owned inhibition on restoration failure.
 
 Historical four-field captures with the original INI identity remain readable. A missing backend cannot authorize restarting a service or releasing its inhibitor. An in-flight legacy transaction remains inhibited and requires a fresh review with explicit backend and attributable service intent. For inactive previous-kernel removal, the existing update plan can bind a fresh capture when no inverse is pending, the service is outside workflow inhibition, and every previously recorded intent field agrees. Review and execution preserve the original deployment digest.

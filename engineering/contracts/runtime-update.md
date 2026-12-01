@@ -31,14 +31,13 @@ activation and dependent route journals are absent before resuming file
 restoration. A remaining or changed journal is a refusal; missing removed
 prerequisites never justify reconstructing or discarding journal ownership.
 
-Successful preparation removes only the exact runtime deployment. The inverse
-may restore the application service intent captured before deployment; success
-does not promise that the application remains stopped. DKMS package
-or source rollback remains the predecessor's lifecycle operation. Preparation
-never selects a route or enables transmission. The application may replace its
-files only after `prepared` with verified runtime absence. It subsequently
-deploys and activates the new provider through the existing public facade. The
-standalone bundle includes the manager used by update execution and the complete
+For current-provider preparation and supported previous-kernel removal, the first plan binds the installed WsprryPi companion’s current backend, saved route, configuration identity and disabled transmit setting together with the service state and administrator mask. Execution rechecks the plan under mutation exclusion. Before the first disruptive effect it persists the approved capture in the root-owned mode-0600 file `/var/lib/rp1-gpclk-dkms/update-application.json`. Its digest, boot ID, update request, deployment digest, companion hash and service fragment identify the transaction. This file survives inverse removal of the provider scripts and runtime directory. The original deployment digest continues to authorize restoration of the owned file inventory.
+
+A supported backend selected between installations can be preserved. A later plan for the same update uses the original update capture. A change to the reviewed companion intent or administrator mask blocks restoration. A service stopped behind an owned inhibitor requires attributable pre-inhibition evidence. When that evidence is missing, preparation refuses and preserves the inhibitor. The failure diagnostic includes the underlying reason and identifies a stopped and still-inhibited service when both observations are available.
+
+Successful preparation removes the exact runtime deployment and verifies that a previously active service restarted with transmission disabled. A previously stopped service stays stopped and an administrator mask remains in place. After restoration, a retry can finish bounded directory cleanup without replaying route or service effects. The provider retires the update record after verifying the service outcome and runtime absence. DKMS package or source rollback remains the predecessor's lifecycle operation. The application may replace its files only after `prepared` with verified runtime absence. It subsequently deploys and activates the new provider through the existing public facade.
+
+The standalone bundle includes the manager used by update execution and the complete
 local import dependencies of every bootstrap helper, including imports inside
 functions. Each helper is byte-identical to its digest-bound deployment payload;
 predeployment validation must not rely on an installed helper or source checkout.
@@ -109,8 +108,7 @@ python3 /usr/lib/rp1-gpclk-dkms/runtime_provider.py update-plan \
 
 Supply the paired `--binding-sha256` and `--artifact-set-sha256` from the owning
 application record when available, and retain them unchanged on execution.
-Interrupted inverse deployment additionally needs its exact
-`--deployment-sha256`; do not invent it if the record is missing.
+When the installation receipt supplies `--deployment-sha256`, retain it on every call. An interrupted inverse requires that exact identity from the request or from the provider’s durable checkpoint for the same original request.
 Validate the public contract, identity, booleans and complete plan digest. If
 `status` is `planned`, review that one bounded step before executing:
 
@@ -162,9 +160,7 @@ continue to own idle/service integration policy.
 
 Update preparation can retire a deployment bound to a previous kernel without
 loading its modules. The v1.0.1 adapter explicitly supports the published v1.0.0 source identity.
-Same-kernel predecessor recovery delegates to its exact authenticated installed
-helper under that helper’s own lock; previous-kernel removal uses the incoming
-adapter. Package-baseline verification authenticates the outgoing package
+For the published v1.1.1 source, the incoming v1.1.2 provider captures update-time intent and carries out recovery itself. Same-kernel v1.0.0 recovery delegates to its authenticated installed helper under its own lock. Previous-kernel removal uses the incoming adapter. Package-baseline verification authenticates the outgoing package
 receipt and complete dpkg payload. Normal activation, readiness, and route selection still
 require the running kernel to match the binding. Removal verifies the retained
 inverse deployment, the bound installed files and application companion, and

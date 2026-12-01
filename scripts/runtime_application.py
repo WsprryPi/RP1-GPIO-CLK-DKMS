@@ -103,15 +103,16 @@ def verify_neutral_intent(record, current):
         raise ValueError('application intent changed before neutral restoration')
 
 
-def neutral_restore(record):
+def neutral_restore(record, *, observe=None):
     """Release only the owned inhibitor and restore the captured service intent."""
-    verify_neutral_intent(record, neutral_capture())
+    capture = observe or neutral_capture
+    verify_neutral_intent(record, capture())
     remove_owned(unit_file(DROPIN), INHIBIT)
     admin.run(('/usr/bin/systemctl', 'daemon-reload'))
     if record['wasActive']:
-        verify_neutral_intent(record, neutral_capture())
+        verify_neutral_intent(record, capture())
         admin.run(('/usr/bin/systemctl', 'start', 'wsprrypi.service'))
-    restored = neutral_capture()
+    restored = capture()
     verify_neutral_intent(record, restored)
     if record['wasActive'] != restored['wasActive']:
         raise ValueError('previously active application did not restart')

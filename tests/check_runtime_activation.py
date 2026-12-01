@@ -122,7 +122,7 @@ class System:
     def service(self, name):
         if name == activation.SOCKET_UNIT:
             return {'load': 'loaded', 'active': 'active' if self.socket_active else 'inactive',
-                'enabled': 'enabled',
+                'enabled': 'disabled',
                 'fragment': ('/tmp/foreign.socket' if self.unit_drift else
                     '/usr/lib/systemd/system/rp1-gpclk-route-manager.socket'),
                 'MainPID': '0'}
@@ -486,7 +486,7 @@ class Tests(unittest.TestCase):
         system = activation.Linux()
         with patch.object(system, 'trusted_file'), \
              patch.object(admin, 'read_regular', return_value=b'{}'), \
-             patch.object(activation.runtime_binding, 'validate', return_value={'kernel': 'other-kernel'}), \
+             patch.object(system, 'binding_validator', return_value={'kernel': 'other-kernel'}), \
              patch.object(admin, 'run') as command:
             with self.assertRaisesRegex(ValueError, 'running kernel'):
                 system.binding()

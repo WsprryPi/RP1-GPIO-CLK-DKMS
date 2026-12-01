@@ -570,7 +570,7 @@ socket, and application are all verified inactive and inhibited. This remains
 retryable when the recovered activation journal is archived or an interrupted
 retirement has removed only an ordered prefix of dependent journals.
 Applications use the versioned [update preparation contract](runtime-update.md)
-for provider recovery and inverse deployment. The provider interprets sessions,
+for provider recovery and inverse deployment. The provider binds current application intent before disrupting service and retains that capture across retries through verified restoration. The retained deployment continues to identify the inverse file operation. The provider interprets sessions,
 generations, journals and interrupted removal; applications retain version
 selection, installation provenance, configuration and service orchestration.
 The update contract also exposes a provider-validated installation receipt.
