@@ -3165,6 +3165,12 @@ def retire_terminal_state(record, root, runner):
         records=[former]
         for child in base.iterdir() if base.exists() else ():
             require(not child.is_symlink(),'substituted provider evidence retained: '+str(child))
+            if child == APT_HANDOFF:
+                ticket = apt_ticket()
+                require(ticket and ticket['phase'] == 'complete' and
+                        ticket['predecessor'].get('client') == ticket['successor'].get('client') == ACTIVE_CLIENT,
+                        'unfinished or foreign package handoff retained')
+                continue
             require(child.name in {'route-group-ownership.json','runtime-admin','facade'}
                     or re.fullmatch(r'rp1-provider-migration\.[0-9a-f]{24}',child.name)
                     or re.fullmatch(r'rp1-gpclk-dkms-development-evidence\.[0-9a-f]{24}',child.name),
@@ -3310,6 +3316,128 @@ def verify_release(args, runner):
             'installationPerformed':False,'candidateMatched':args.compare_candidate is not None}
 
 
+APT_HANDOFF = DEFAULT_RECORD.with_name('apt-handoff.json')
+
+
+def apt_ticket():
+    if not APT_HANDOFF.exists() and not APT_HANDOFF.is_symlink():
+        return None
+    record_file_identity(APT_HANDOFF)
+    ticket = strict_json(APT_HANDOFF.read_bytes())
+    require(ticket['phase'] in ('releasing', 'retiring', 'released', 'accepting', 'activating', 'complete'),
+            'invalid native package handoff journal')
+    return ticket
+
+
+def apt_handoff(args, runner):
+    state = secure_state_dir(args.state_dir)
+    plan = load_plan(state)
+    digest = sha256_bytes(canonical(plan))
+    require(args.plan_sha256 == digest and not plan.get('dryRun') and plan['decision']['install'] is True,
+            'native package handoff requires the reviewed install plan')
+    candidate = plan['resolved']
+    require(plan.get('client') == ACTIVE_CLIENT == 'WsprryPi/WsprryPi' and candidate['channel'] == 'release',
+            'native package handoff requires a station release plan')
+    archive = pathlib.Path(candidate['packagePath'])
+    require(archive.parent == state, 'archive must be retained in the reviewed state directory')
+    validate_candidate_before_update(candidate, runner)
+    manifest = candidate['manifest']
+    ticket = apt_ticket()
+    old, identity, reason = load_ownership_record(DEFAULT_RECORD)
+    if ticket is None:
+        require(old and old['client'] == ACTIVE_CLIENT and old['channel'] == 'release'
+                and record_digest(DEFAULT_RECORD) == plan['recordSha256'], 'unqualified package predecessor')
+        for pending in (removal_pending_path(DEFAULT_RECORD), retirement_proof(DEFAULT_RECORD, pathlib.Path('/'))):
+            require(not pending.exists() and not pending.is_symlink(), 'pending provider retirement blocks package handoff')
+        classify_transition(old, candidate)
+    else:
+        require(ticket['plan'] == digest and ticket['state'] == str(state), 'another native plan is pending')
+    if args.command == 'apt-check':
+        return {'planSha256': digest, 'handoffContract': 'rp1-native-apt-v1'}
+    witness = runner.run(['/usr/bin/python3', '-EsB', '/usr/local/lib/wsprrypi/runtime_reconcile.py',
+                          'package-applied' if args.command == 'apt-accept' else 'package-idle', digest])
+    require(witness.stdout.strip() == 'idle', 'station did not confirm persistent inhibition')
+    if ticket is None:
+        require(args.command == 'apt-release', 'no released package handoff to accept')
+        ticket = {'plan': digest, 'state': str(state), 'predecessor': old, 'phase': 'releasing'}
+        atomic_json_new(APT_HANDOFF, ticket)
+
+    def advance(phase):
+        ticket['phase'] = phase
+        atomic_json(APT_HANDOFF, ticket)
+
+    previous = ticket['predecessor']
+    passive = dict(previous)
+    passive.pop('runtime', None)
+    if ticket['phase'] == 'releasing':
+        require(old == previous or old == passive, 'predecessor changed during provider release')
+        remove_owned_runtime_for_fresh_activation(DEFAULT_RECORD, old, identity, runner, candidate)
+        advance('retiring')
+    if ticket['phase'] == 'retiring':
+        # No native replacement has been authorized yet. Repeat the installed
+        # file and module checks even after a crash following receipt removal.
+        validate_release_removal(passive, pathlib.Path('/'), runner)
+        old, identity, reason = load_ownership_record(DEFAULT_RECORD)
+        if identity is not None:
+            require(old == passive, 'passive predecessor receipt differs')
+            remove_ownership_record(DEFAULT_RECORD, identity)
+        else:
+            require(not DEFAULT_RECORD.exists() and not DEFAULT_RECORD.is_symlink(), 'unsafe predecessor receipt')
+        package_removal_preflight(passive, pathlib.Path('/'), runner)
+        advance('released')
+    if ticket['phase'] == 'released':
+        require(not DEFAULT_RECORD.exists() and not DEFAULT_RECORD.is_symlink(),
+                'provider ownership appeared during the native transaction')
+    if args.command == 'apt-accept':
+        # Re-read native evidence on every retry, even if an earlier process
+        # wrote the successor receipt or completed activation before it died.
+        status = runner.run(['dpkg-query', '-W', '-f=${Status} ${Version}', PACKAGE_NAME]).stdout
+        require(status == 'install ok installed ' + manifest['debianVersion'], 'native provider is not configured')
+        verify_installed_release(pathlib.Path('/'), manifest, runner,
+                                 allow_owned_runtime=ticket['phase'] in ('activating', 'complete'))
+        artifacts = module_artifacts(pathlib.Path('/'))
+        validated = validate_recorded_module_artifacts(artifacts)
+        kernels = {pathlib.PurePosixPath(item['path']).parts[3] for item in validated}
+        previous_kernels = {pathlib.PurePosixPath(item['path']).parts[3] for item in passive['moduleArtifacts']}
+        require(previous_kernels <= kernels, 'native replacement lost a predecessor kernel module pair')
+        for item in validated:
+            path = item['path']
+            kernel = pathlib.PurePosixPath(path).parts[3]
+            version = runner.run(['modinfo', '-F', 'version', path]).stdout.strip()
+            vermagic = runner.run(['modinfo', '-F', 'vermagic', path]).stdout.split()
+            require(version == manifest['productVersion'] and vermagic[:1] == [kernel],
+                    'native module identity differs from successor version or kernel')
+        if ticket['phase'] != 'released':
+            require(artifacts == ticket['successor']['moduleArtifacts'], 'successor native modules changed')
+    if args.command == 'apt-accept' and ticket['phase'] == 'released':
+        ticket['successor'] = dict(passive, tag=candidate['tag'], sourceCommit=candidate['commit'],
+                                   manifest=manifest, moduleArtifacts=artifacts)
+        advance('accepting')
+    if args.command == 'apt-accept' and ticket['phase'] == 'accepting':
+        if not DEFAULT_RECORD.exists():
+            atomic_json_new(DEFAULT_RECORD, ticket['successor'])
+        require(load_ownership_record(DEFAULT_RECORD)[0] == ticket['successor'], 'successor receipt changed')
+        advance('activating')
+    if args.command == 'apt-accept' and ticket['phase'] in ('activating', 'complete'):
+        current = load_ownership_record(DEFAULT_RECORD)[0]
+        require(current and {k: v for k, v in current.items() if k != 'runtime'} == ticket['successor'],
+                'activation lost successor ownership')
+        if ticket['phase'] == 'complete':
+            require('runtime' in current and sha256_bytes(canonical(current['runtime'])) == ticket.get('runtimeSha256'),
+                    'completed successor runtime receipt changed')
+    if args.command == 'apt-accept' and ticket['phase'] == 'activating':
+        activate_runtime(args, runner)
+        confirmed = load_ownership_record(DEFAULT_RECORD)[0]
+        require(confirmed and 'runtime' in confirmed and
+                {k: v for k, v in confirmed.items() if k != 'runtime'} == ticket['successor'],
+                'activation did not retain the verified successor')
+        ticket['runtimeSha256'] = sha256_bytes(canonical(confirmed['runtime']))
+        publish_facade()
+        advance('complete')
+    return {'phase': ticket['phase'], 'planSha256': digest, 'archive': str(archive),
+            'archiveSha256': manifest['package']['sha256']}
+
+
 def dispatch(args):
     operation=args.command
     envelope={'schemaVersion':1,'contract':PUBLIC_CONTRACT,'operation':operation,'status':'ok'}
@@ -3325,6 +3453,10 @@ def dispatch(args):
                 'providerIdentity':plan.get('providerIdentity'),**public_plan(args)}
     require(os.geteuid()==0,'provider lifecycle effects require root')
     with lifecycle_lock():
+        if operation in ('apt-check', 'apt-release', 'apt-accept'):
+            return {**envelope, **apt_handoff(args, runner)}
+        ticket = apt_ticket()
+        require(ticket is None or ticket['phase'] == 'complete', 'external native package handoff in progress')
         expected=public_plan(args)
         require(args.plan_sha256==expected['planSha256'],'provider lifecycle plan digest changed')
         require(record_digest(args.record)==expected['recordSha256'],'provider receipt changed since planning; obtain a fresh plan')
@@ -3403,6 +3535,11 @@ def parser() -> argparse.ArgumentParser:
         item.add_argument("--state-dir", type=pathlib.Path)
     for item in (removal_update_parser, remove_parser):
         item.add_argument("--state-dir", type=pathlib.Path)
+    for verb in ('apt-check', 'apt-release', 'apt-accept'):
+        item = sub.add_parser(verb)
+        item.add_argument('--state-dir', type=pathlib.Path, required=True)
+        item.add_argument('--plan-sha256', required=True)
+        item.set_defaults(record=DEFAULT_RECORD, root=pathlib.Path('/'), debug=False)
     audit=sub.add_parser('verify-release')
     audit.add_argument('--state-dir',type=pathlib.Path,required=True)
     audit.add_argument('--requirements',type=pathlib.Path)
