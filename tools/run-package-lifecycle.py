@@ -71,6 +71,7 @@ def execute(cancellation):
         command = ['docker', 'run', '--rm', '--network', 'none', '--cap-drop', 'ALL',
                    '--cap-add', 'CHOWN', '--cap-add', 'FOWNER', '--cap-add', 'SETUID',
                    '--cap-add', 'SETGID', '--security-opt', 'no-new-privileges',
+                   '--tmpfs', '/sys:rw,nosuid,nodev,noexec,size=1m',
                    '--pids-limit', '256', '--cpus', '4', '--memory', '2g',
                    '--cidfile', str(output/(scenario+'.cid')),
                    '--label', RUN_LABEL+'='+run_id,
@@ -80,6 +81,7 @@ def execute(cancellation):
                    '-v', str(args.candidate)+':/candidate:ro',
                    '-v', str(args.predecessor)+':/predecessor:ro',
                    '-v', str(destination)+':/results', identity['Id'],
+                   '/source/tests/with_package_board.sh', 'pi5',
                    'python3', '/source/tests/package_lifecycle_linux.py', scenario]
         result, primary, cancelled = None, None, False
         log = output/(scenario+'.log')

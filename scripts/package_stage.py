@@ -25,6 +25,10 @@ def payload_sources(root=ROOT):
     result.update({
         'usr/libexec/rp1-gpclk-dkms/version_identity.py': 'scripts/version_identity.py',
         'usr/libexec/rp1-gpclk-dkms/version.h': 'include/rp1_gpclk/version.h',
+        'usr/libexec/rp1-gpclk-dkms/build-kernel': 'scripts/package_build.sh',
+        'usr/libexec/rp1-gpclk-dkms/detect': 'scripts/package_detect.sh',
+        'usr/lib/systemd/system-generators/rp1-gpclk-dkms-detect': 'scripts/package_detect_generator.sh',
+        'usr/lib/systemd/system/rp1-gpclk-dkms-detect.service': 'systemd/rp1-gpclk-dkms-detect.service',
         'usr/libexec/rp1-gpclk-dkms/package_preflight.py': 'scripts/package_preflight.py',
         'usr/libexec/rp1-gpclk-dkms/package_indices.py': 'scripts/package_indices.py',
         'usr/libexec/rp1-gpclk-dkms/package_signatures.py': 'scripts/package_signatures.py',
@@ -49,9 +53,17 @@ def render_dkms(text):
         raise ValueError('DKMS build profile differs')
     text = text.replace('#MODULE_VERSION#', VERSION)
     text = text.replace('MAKE[0]="make KERNEL_BUILD=${kernel_source_dir}"',
-                        'MAKE[0]="make KERNEL_BUILD=${kernel_source_dir} RP1_RUNTIME_CONTROLLER=1"')
+                        'MAKE[0]="/usr/libexec/rp1-gpclk-dkms/build-kernel ${kernelver} KERNEL_BUILD=${kernel_source_dir} RP1_RUNTIME_CONTROLLER=1"')
     text += ('\nBUILT_MODULE_NAME[1]="rp1_route_controller"\n'
              'BUILT_MODULE_LOCATION[1]="."\nDEST_MODULE_LOCATION[1]="/updates/dkms"\n')
+    # DKMS uses the native strip binary. On a mixed system do not run an
+    # ARM32 strip against the AArch64 modules produced by the cross compiler.
+    text += ('\nif [ "$(/usr/bin/dpkg --print-architecture)" = armhf ]; then\n'
+             '    STRIP[0]="no"; STRIP[1]="no"\nfi\n')
+    # Kernel/header postinst hooks source dkms.conf independently of dpkg.
+    text += ('\nif ! rp1_target=$(/usr/bin/python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py policy)'
+             ' || [ "$rp1_target" != eligible ]; then\n'
+             '    AUTOINSTALL=""\n    BUILD_EXCLUSIVE_KERNEL="^$"\nfi\nunset rp1_target\n')
     return text
 
 
@@ -62,7 +74,7 @@ def stage(destination):
         if (ROOT/source).is_symlink():
             raise ValueError('package source symlink')
         shutil.copyfile(ROOT/source, path)
-        path.chmod(0o644 if target.endswith('/version.h') else 0o755 if target.endswith('/rp1-gpclk-route-manager') or
+        path.chmod(0o644 if target.endswith('/version.h') else 0o755 if target.endswith(('/rp1-gpclk-route-manager','/rp1-gpclk-dkms-detect')) or
                    target.startswith('usr/libexec/rp1-gpclk-dkms/') else 0o644)
     dkms = destination/f'usr/src/rp1-gpclk-dkms-{VERSION}/dkms.conf'
     dkms.write_text(render_dkms((ROOT/'dkms.conf').read_text()))

@@ -9,6 +9,7 @@ from pathlib import Path
 import os
 import hashlib
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,138 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Tests(unittest.TestCase):
+    def test_positive_target_identity(self):
+        pi5 = ['raspberrypi,5-model-b', 'brcm,bcm2712']
+        pi4 = ['raspberrypi,4-model-b', 'brcm,bcm2711']
+        self.assertEqual(guard.classify('Raspberry Pi 5 Model B Rev 1.0', pi5), 'eligible')
+        self.assertEqual(guard.classify('Raspberry Pi Compute Module 5 Rev 1.1',
+                         ['raspberrypi,5-compute-module', 'brcm,bcm2712']), 'eligible')
+        self.assertEqual(guard.classify('Raspberry Pi 4 Model B Rev 1.5', pi4), 'inactive')
+        for model, board, chip, expected in (
+            ('5', '5-model-b', '2712', 'eligible'),
+            ('Compute Module 5 Lite', '5-compute-module', '2712', 'eligible'),
+            ('3 Model B+', '3-model-b-plus', '2837', 'inactive'),
+            ('2 Model B rev 1.2', '2-model-b-rev2', '2837', 'inactive'),
+            ('Compute Module 4 IO Board', '4-compute-module', '2711', 'inactive'),
+            ('Model B rev2', 'model-b-rev2', '2835', 'inactive')):
+            self.assertEqual(guard.classify('Raspberry Pi '+model, ['raspberrypi,'+board, 'brcm,bcm'+chip]), expected)
+        for model, ids in [('Raspberry Pi 400', pi4), ('Raspberry Pi 5', pi4),
+                           ('Raspberry Pi 5', pi5 + pi4), ('Raspberry Pi 5', [])]:
+            with self.subTest(model=model, ids=ids), self.assertRaises(ValueError):
+                guard.classify(model, ids)
+
+    def test_enrollment_optout_and_deferred_detection(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(guard, 'OWNER_UID', os.getuid()):
+            root = Path(directory).resolve()
+            (root/'var/lib').mkdir(parents=True)
+            with patch.dict(os.environ, SYSTEMD_OFFLINE='1'):
+                self.assertEqual(guard.policy(root, guard.regular), 'deferred')
+                guard.marker(root, 'defer')
+                guard.marker(root, 'defer')
+            tree = root/'sys/firmware/devicetree/base'
+            tree.mkdir(parents=True)
+            (tree/'model').write_bytes(b'Raspberry Pi 5\0')
+            (tree/'compatible').write_bytes(b'raspberrypi,5-model-b\0brcm,bcm2712\0')
+            with patch.dict(os.environ, SYSTEMD_OFFLINE='0'), patch.object(
+                    guard.subprocess, 'check_output', return_value='arm64') as architecture:
+                with patch.object(guard.platform, 'freedesktop_os_release', return_value={'VERSION_CODENAME':'bookworm'}) as release:
+                    architecture.return_value = 'armhf'
+                    self.assertEqual(guard.policy(root, guard.regular), 'inactive')
+                    record = root/'var/lib/wsprrypi-apt/enrollment.json'
+                    record.parent.mkdir()
+                    for choice in ('auto', 'preserve'):
+                        record.write_text('{"rp1":"'+choice+'"}')
+                        self.assertEqual(guard.policy(root, guard.regular), 'inactive')
+                    record.unlink()
+                    release.return_value = {'VERSION_CODENAME':'trixie'}
+                    self.assertEqual(guard.policy(root, guard.regular), 'eligible')
+                    release.return_value = {}
+                    with self.assertRaises(ValueError):
+                        guard.policy(root, guard.regular)
+                    for invalid in ('', 'amd64'):
+                        architecture.return_value = invalid
+                        with self.assertRaises(ValueError):
+                            guard.policy(root, guard.regular)
+                    architecture.return_value = 'arm64'
+                self.assertEqual(guard.policy(root, guard.regular), 'eligible')
+                guard.marker(root, 'clear')
+                record = root/'var/lib/wsprrypi-apt/enrollment.json'
+                for choice, result in [('disabled', 'inactive'), ('auto', 'eligible'), ('preserve', 'eligible')]:
+                    record.write_text('{"rp1":"'+choice+'"}')
+                    self.assertEqual(guard.policy(root, guard.regular), result)
+                for invalid in ('[]', '{}', '{"rp1":"none"}', '{"rp1":"disabled","rp1":"auto"}'):
+                    record.write_text(invalid)
+                    with self.assertRaises(ValueError):
+                        guard.policy(root, guard.regular)
+                record.unlink()
+                marker = root/'etc/rp1-gpclk-dkms/disable-dkms'
+                marker.parent.mkdir(parents=True)
+                marker.touch()
+                self.assertEqual(guard.policy(root, guard.regular), 'inactive')
+                os.link(marker, marker.parent/'linked')
+                with self.assertRaises(ValueError):
+                    guard.policy(root, guard.regular)
+                self.assertTrue(marker.exists())
+
+    def test_bookworm_kernel_config_cache(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(guard, 'OWNER_UID', os.getuid()):
+            root = Path(directory).resolve()
+            version = root/'cache'
+            source = root/'source'
+            source.mkdir()
+            kernel = '6.12.115+rpt-rpi-v8'
+            headers = root/'usr/src'/('linux-headers-'+kernel)
+            headers.mkdir(parents=True)
+            build = root/'lib/modules'/kernel/'build'
+            build.parent.mkdir(parents=True)
+            build.symlink_to(headers)
+            reference = headers/'.config'
+            reference.write_bytes(b'kernel config')
+            (headers/'include/config').mkdir(parents=True)
+            (headers/'include/config/kernel.release').write_text(kernel+'\n')
+            copy = version/kernel/'aarch64/log/.config'
+            copy.parent.mkdir(parents=True)
+            copy.write_bytes(reference.read_bytes())
+            guard.cache_ownership(version, source, root)
+            copy.write_bytes(b'foreign')
+            with self.assertRaises(ValueError):
+                guard.cache_ownership(version, source, root)
+            self.assertEqual(copy.read_bytes(), b'foreign')
+            copy.unlink()
+            os.link(reference, copy)
+            with self.assertRaises(ValueError):
+                guard.cache_ownership(version, source, root)
+            copy.unlink()
+            copy.symlink_to(reference)
+            with self.assertRaises(ValueError):
+                guard.cache_ownership(version, source, root)
+            copy.unlink()
+            copy.write_bytes(reference.read_bytes())
+            headers.chmod(0o777)
+            with self.assertRaises(ValueError):
+                guard.cache_ownership(version, source, root)
+            headers.chmod(0o755)
+            build.unlink()
+            build.symlink_to(source)
+            with self.assertRaises(ValueError):
+                guard.cache_ownership(version, source, root)
+
+    def test_dkms_hook_requires_successful_positive_policy(self):
+        config = stage.render_dkms((ROOT/'dkms.conf').read_text())
+        config = config.replace('/usr/bin/dpkg --print-architecture', 'echo armhf')
+        policy = '/usr/bin/python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py policy'
+        self.assertIn(policy, config)
+        for output, status in [('eligible', 0), ('inactive', 0), ('deferred', 0),
+                               ('unknown', 0), ('', 1), ('eligible', 1)]:
+            script = config.replace(policy, f"echo '{output}'; exit {status}")
+            script += '\ntest "${STRIP[*]}" = "no no" || exit 1\n'
+            if output == 'eligible' and status == 0:
+                script += 'test "$AUTOINSTALL" = yes && [[ 6.12.119+rpt-rpi-v8 =~ $BUILD_EXCLUSIVE_KERNEL ]]'
+            else:
+                script += 'test -z "$AUTOINSTALL" && ! [[ 6.12.119+rpt-rpi-v8 =~ $BUILD_EXCLUSIVE_KERNEL ]]'
+            with self.subTest(output=output, status=status):
+                subprocess.run(['bash', '-c', script], check=True)
+
     def test_package_build_and_module_closure(self):
         sources = stage.payload_sources()
         self.assertIn(('usr/src/rp1-gpclk-dkms-' + VERSION + '/controller/main.c'), sources)

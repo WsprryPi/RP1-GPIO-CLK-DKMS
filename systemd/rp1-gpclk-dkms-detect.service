@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Detect Raspberry Pi hardware after offline RP1 package installation
+After=local-fs.target
+ConditionPathIsDirectory=/var/lib/rp1-gpclk-dkms-detection-pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/rp1-gpclk-dkms/detect

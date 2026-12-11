@@ -4,13 +4,20 @@ set -eu
 set -- "${1:-}" "${2:-}"
 
 if [ "$1" = configure ]; then
-    python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py configure
+    target=$(python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py configure --print-target)
+    case "$target" in
+        deferred) python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py defer; exit 0 ;;
+        inactive) python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py clear; exit 0 ;;
+        eligible) ;;
+        *) exit 1 ;;
+    esac
     current='@DEBIAN_VERSION@'
     if [ "$2" = "$current" ] && python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py installed; then
         python3 -I /usr/libexec/rp1-gpclk-dkms/package_indices.py
         if ! getent group rp1-gpclk-route >/dev/null; then
             addgroup --system rp1-gpclk-route
         fi
+        python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py clear
         exit 0
     fi
 fi
@@ -23,5 +30,6 @@ if [ "$1" = configure ]; then
     if ! getent group rp1-gpclk-route >/dev/null; then
         addgroup --system rp1-gpclk-route
     fi
+    python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py clear
 fi
 exit 0

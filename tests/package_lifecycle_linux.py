@@ -361,7 +361,7 @@ set -eu
 if [ -f /tmp/python-boundary-fault ]; then
     boundary=$(cat /tmp/python-boundary-fault)
     case "$boundary:$*" in
-    'preinstall:-I - unpack'|'configure:-I /usr/libexec/rp1-gpclk-dkms/package_preflight.py configure')
+    'preinstall:-I - unpack'|'configure:-I /usr/libexec/rp1-gpclk-dkms/package_preflight.py configure --print-target')
         rm /tmp/python-boundary-fault
         echo "injected $boundary Python boundary failure (exit 64)" >&2
         exit 64 ;;

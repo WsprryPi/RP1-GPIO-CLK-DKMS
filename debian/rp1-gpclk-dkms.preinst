@@ -9,10 +9,10 @@ printf '%s\n' "$preflight"
 case "$preflight" in
 *'"transition": "replace"'*)
     current=$(python3 -I /usr/libexec/rp1-gpclk-dkms/version_identity.py version)
-    if [ -n "$(dkms status -m rp1-gpclk-dkms -v "$current")" ]; then
+    if [ -d /var/lib/dkms/rp1-gpclk-dkms ] && [ -n "$(dkms status -m rp1-gpclk-dkms -v "$current")" ]; then
         dkms remove -m rp1-gpclk-dkms -v "$current" --all
+        python3 -I /usr/libexec/rp1-gpclk-dkms/package_indices.py remove
     fi
-    python3 -I /usr/libexec/rp1-gpclk-dkms/package_indices.py remove
     ;;
 esac
 
