@@ -76,26 +76,44 @@ jobs:
         if: always()
         timeout-minutes: 1
         run: python3 tools/summarize-lifecycle.py /tmp/rp1-lifecycle-results/result.json
+      - name: Inactive provider upgrade and deferred target detection
+        timeout-minutes: 10
+        run: |
+          for policy in disabled inactive; do
+            board=pi5
+            if [ "$policy" = inactive ]; then board=pi4; fi
+            docker run --rm --network none --cap-drop ALL \
+              --cap-add CHOWN --cap-add FOWNER --cap-add SETUID --cap-add SETGID \
+              --security-opt no-new-privileges --tmpfs /sys:rw,nosuid,nodev,noexec,size=1m \
+              -v "$PWD:/source:ro" \
+              -v /tmp/rp1-lifecycle-inputs:/inputs:ro rp1-lifecycle /source/tests/with_package_board.sh "$board" sh -ec '
+                set -- /inputs/predecessor/*.deb
+                export PHASE2_PASSIVE_PREDECESSOR="$1"
+                /source/tests/package_target_linux.sh /inputs/candidate/*.deb "$0"
+              ' "$policy"
+          done
       - name: Public provider removal with real package preflight
         timeout-minutes: 10
         run: |
           mkdir -m 0777 /tmp/rp1-public-removal-results
           docker run --rm --network none --cap-drop ALL \
             --cap-add CHOWN --cap-add FOWNER --cap-add SETUID --cap-add SETGID \
-            --security-opt no-new-privileges -e PYTHONDONTWRITEBYTECODE=1 \
+            --security-opt no-new-privileges --tmpfs /sys:rw,nosuid,nodev,noexec,size=1m \
+            -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/source:ro" -v /tmp/rp1-lifecycle-inputs/candidate:/candidate:ro \
             -v /tmp/rp1-lifecycle-inputs/predecessor:/predecessor:ro \
             -v /tmp/rp1-public-removal-results:/results \
-            -w /source rp1-lifecycle python3 tests/provider_package_removal_linux.py
+            -w /source rp1-lifecycle /source/tests/with_package_board.sh pi5 python3 tests/provider_package_removal_linux.py
       - name: Native version upgrade and clean uninstall
         timeout-minutes: 20
         run: |
           mkdir -m 0777 /tmp/rp1-upgrade-results
           docker run --rm --network none --cap-drop ALL \
             --cap-add CHOWN --cap-add FOWNER --cap-add SETUID --cap-add SETGID \
-            --security-opt no-new-privileges -e PYTHONDONTWRITEBYTECODE=1 \
+            --security-opt no-new-privileges --tmpfs /sys:rw,nosuid,nodev,noexec,size=1m \
+            -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/source:ro" -v /tmp/rp1-upgrade-results:/results \
-            -w /source rp1-lifecycle python3 tests/package_upgrade_linux.py
+            -w /source rp1-lifecycle /source/tests/with_package_board.sh pi5 python3 tests/package_upgrade_linux.py
       - name: Published v1.0.0 upgrade after a kernel update
         timeout-minutes: 20
         env:
@@ -107,8 +125,9 @@ jobs:
           (cd /tmp/rp1-published-100 && sha256sum -c SHA256SUMS)
           docker run --rm --network none --cap-drop ALL \
             --cap-add CHOWN --cap-add FOWNER --cap-add SETUID --cap-add SETGID \
-            --security-opt no-new-privileges -e PYTHONDONTWRITEBYTECODE=1 \
+            --security-opt no-new-privileges --tmpfs /sys:rw,nosuid,nodev,noexec,size=1m \
+            -e PYTHONDONTWRITEBYTECODE=1 \
             -v "$PWD:/source:ro" -v /tmp/rp1-lifecycle-inputs/candidate:/candidate:ro \
             -v /tmp/rp1-published-100:/published-100:ro \
             -v /tmp/rp1-kernel-upgrade-results:/results \
-            -w /source rp1-lifecycle python3 tests/kernel_upgrade_recovery_linux.py
+            -w /source rp1-lifecycle /source/tests/with_package_board.sh pi5 python3 tests/kernel_upgrade_recovery_linux.py

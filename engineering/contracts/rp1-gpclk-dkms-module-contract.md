@@ -583,3 +583,5 @@ The source-development manager remains passive-query-only.
 ### Terminal provider retirement
 
 The public lifecycle owns final retirement of attributable provider journals, facade closures, predecessor recovery inputs, the empty runtime directory and an unused provider-created route group after native package/module absence. It preserves unknown or substituted data and retains a protected retry receipt until retirement completes. Predecessor removal inside an upgrade retains recovery state. Provider effects serialize on the existing `/run/lock` directory inode; legacy lock files are also locked and retained until reboot when present.
+
+The [provider lifecycle contract](provider-lifecycle.md#native-package-handoff) defines the journaled transfer of a managed release to native package administration. Package acceptance restores a verified neutral runtime. It grants no route or output authority.

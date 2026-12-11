@@ -16,9 +16,12 @@ Package: rp1-gpclk-dkms
 Architecture: all
 Pre-Depends: python3
 Depends:
- dkms (>= 3.2.2),
+ dkms (>= 3.0.10),
  dkms (<< 3.3),
  adduser,
+ debconf,
+ make,
+ gcc-aarch64-linux-gnu,
  device-tree-compiler,
  python3,
  openssl,

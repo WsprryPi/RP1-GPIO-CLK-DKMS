@@ -6,19 +6,144 @@ sys.dont_write_bytecode = True
 from pathlib import Path
 import hashlib
 import json
+import os
+import platform
 import re
 import shlex
 import stat
-import sys
+import subprocess
 
 OWNER_UID = 0  # Internal fixture seam; never an environment or CLI override.
 KERNEL = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+\+rpt-rpi-(?:2712|v8)')
 PACKAGE = 'rp1-gpclk-dkms'
-# Isolated installed entrypoints explicitly import their own packaged helper.
-if '__file__' in globals():
+# The embedded preinst gets version_identity from its sealed bootstrap.
+# Only a file-backed entry point needs its own directory on the import path.
+if '__file__' in globals() and __file__ != '<stdin>':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from version_identity import (VERSION, DEBIAN, REPOSITORY, LIFECYCLE, parse,
                               transition, from_header)
+
+
+def classify(model, compatibles):
+    board = [item for item in compatibles if item.startswith('raspberrypi,')]
+    soc = [item for item in compatibles if item.startswith('brcm,bcm')]
+    if len(board) != 1 or len(soc) != 1:
+        raise ValueError('missing or conflicting Raspberry Pi device-tree identity')
+    model = re.sub(r' [Rr]ev [0-9.]+$', '', model)
+    if model.endswith('+'):
+        model = model[:-1]+' Plus'
+    # Stock device trees for the compute module carrier boards name the carrier.
+    model = {'Raspberry Pi Compute Module IO board rev1': 'Raspberry Pi Compute Module',
+             'Raspberry Pi Compute Module 3 IO board V3.0': 'Raspberry Pi Compute Module 3',
+             'Raspberry Pi Compute Module 4 IO Board': 'Raspberry Pi Compute Module 4'}.get(model, model)
+    family = {
+        'raspberrypi,5-model-b': ('Raspberry Pi 5', 'Raspberry Pi 5 Model B'),
+        'raspberrypi,5-compute-module': ('Raspberry Pi Compute Module 5', 'Raspberry Pi Compute Module 5 Lite'),
+    }
+    if board[0] in family and model in family[board[0]] and soc[0] in ('brcm,bcm2712','brcm,bcm2712d0'):
+        return 'eligible'
+    older = {
+        'model-a': ('Model A', 'bcm2835'), 'model-a-plus': ('Model A Plus', 'bcm2835'),
+        'model-b': ('Model B', 'bcm2835'), 'model-b-plus': ('Model B Plus', 'bcm2835'),
+        'model-zero': ('Zero', 'bcm2835'), 'model-zero-w': ('Zero W', 'bcm2835'),
+        'model-b-rev2': ('Model B rev2', 'bcm2835'),
+        '0-compute-module': ('Compute Module 0', 'bcm2837'),
+        '2-compute-module': ('Compute Module 2', 'bcm2836'),
+        '2-model-b-rev2': ('2 Model B', 'bcm2837'),
+        'compute-module': ('Compute Module', 'bcm2835'),
+        '2-model-b': ('2 Model B', 'bcm2836', 'bcm2837'),
+        '3-model-b': ('3 Model B', 'bcm2837'), '3-model-b-plus': ('3 Model B Plus', 'bcm2837'),
+        '3-model-a-plus': ('3 Model A Plus', 'bcm2837'),
+        '3-compute-module': ('Compute Module 3', 'bcm2837'),
+        '3-compute-module-plus': ('Compute Module 3 Plus', 'bcm2837'),
+        'model-zero-2-w': ('Zero 2 W', 'bcm2837'),
+        '4-model-b': ('4 Model B', 'bcm2711'), '400': ('400', 'bcm2711'),
+        '4-compute-module': ('Compute Module 4', 'bcm2711'),
+        '4-compute-module-s': ('Compute Module 4S', 'bcm2711'),
+    }
+    identity = older.get(board[0].removeprefix('raspberrypi,'))
+    if identity and model == 'Raspberry Pi '+identity[0] and soc[0][5:] in identity[1:]:
+        return 'inactive'
+    raise ValueError('unrecognized or conflicting Raspberry Pi target: '+model)
+
+
+def policy(root, regular):
+    # The image builder explicitly marks an offline transaction. Never consume
+    # a build host device tree as the image's hardware identity.
+    marker(root)
+    if os.environ.get('SYSTEMD_OFFLINE') == '1':
+        return 'deferred'
+    tree = root/'sys/firmware/devicetree/base'
+    model = (tree/'model').read_bytes().rstrip(b'\0').decode()
+    compatible = (tree/'compatible').read_bytes().rstrip(b'\0').decode().split('\0')
+    target = classify(model, compatible)
+    optout = root/'etc/rp1-gpclk-dkms/disable-dkms'
+    if os.path.lexists(optout):
+        if policy_bytes(root, optout, regular).strip() not in (b'', b'1'):
+            raise ValueError('invalid provider opt-out marker')
+        return 'inactive'
+    enrollment = root/'var/lib/wsprrypi-apt/enrollment.json'
+    if os.path.lexists(enrollment):
+        def unique(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError('duplicate enrolled policy field')
+            return result
+        record = json.loads(policy_bytes(root, enrollment, regular), object_pairs_hook=unique)
+        if not isinstance(record, dict):
+            raise ValueError('invalid enrolled RP1 policy')
+        choice = record.get('rp1')
+        if choice == 'disabled':
+            return 'inactive'
+        if choice not in ('auto','preserve'):
+            raise ValueError('unknown enrolled RP1 policy')
+    if target != 'eligible':
+        return target
+    architecture = subprocess.check_output(['/usr/bin/dpkg', '--print-architecture'],
+                                          text=True, timeout=10).strip()
+    if architecture not in ('armhf', 'arm64'):
+        raise ValueError('unqualified userspace architecture for RP1: '+architecture)
+    if architecture == 'armhf':
+        # The kernel can be AArch64 even though the installed userspace is armhf.
+        suite = platform.freedesktop_os_release().get('VERSION_CODENAME')
+        if suite == 'bookworm':
+            return 'inactive'
+        if suite != 'trixie':
+            raise ValueError('unqualified armhf userspace for RP1')
+    return target
+
+
+def trusted_parent(root, path):
+    for parent in path.parents:
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != OWNER_UID or info.st_mode & 0o022:
+            raise ValueError('unsafe policy directory: '+str(parent))
+        if parent == root:
+            return
+    raise ValueError('policy outside target')
+
+
+def policy_bytes(root, path, regular):
+    trusted_parent(root, path)
+    if path.lstat().st_nlink != 1:
+        raise ValueError('linked policy file: '+str(path))
+    return regular(path)
+
+
+def marker(root, action=None):
+    path = root/'var/lib/rp1-gpclk-dkms-detection-pending'
+    trusted_parent(root, path)
+    if os.path.lexists(path):
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+                or info.st_uid != OWNER_UID or any(path.iterdir())):
+            raise ValueError('foreign deferred detection marker preserved')
+        if action == 'clear':
+            path.rmdir()
+    elif action == 'defer':
+        path.mkdir(mode=0o700)
+
+
 INCOMING = None
 RECEIPT = 'usr/libexec/rp1-gpclk-dkms/package-identity.json'
 
@@ -95,7 +220,7 @@ def package_transition(root, owned):
         if member not in owned:
             raise ValueError('outgoing receipt has no package ownership')
         if not present(member):
-            if kind in ('same', 'replace'):
+            if kind in ('same', 'replace') or member.is_relative_to(root/'usr/share/doc'/PACKAGE):
                 continue
             raise ValueError('incomplete outgoing package; exact repair required before upgrade')
         if hashlib.sha256(regular(member)).hexdigest() != digest:
@@ -139,11 +264,11 @@ def payload_ownership(root, complete=False):
         hashes[path] = digest
     for path in owned:
         if not present(path):
-            if complete:
+            if complete and not path.is_relative_to(root/'usr/share/doc'/PACKAGE):
                 raise ValueError('missing package payload requires reinstall: '+str(path))
             continue
         if path in hashes:
-            expected_mode = (0o644 if path.name in ('version.h', 'package-identity.json') else 0o755 if path.name == 'rp1-gpclk-route-manager' or
+            expected_mode = (0o644 if path.name in ('version.h', 'package-identity.json') else 0o755 if path.name in ('rp1-gpclk-route-manager','rp1-gpclk-dkms-detect') or
                              path.is_relative_to(root/'usr/libexec/rp1-gpclk-dkms') else 0o644)
             if stat.S_IMODE(path.stat().st_mode) != expected_mode:
                 raise ValueError('modified package mode preserved: '+str(path))
@@ -171,12 +296,23 @@ def payload_ownership(root, complete=False):
                                         stat.S_IMODE(member.stat().st_mode) != 0o755):
                     raise ValueError('unsafe private package descendant: '+str(member))
     for name in ('usr/sbin/rp1-gpclk-route-manager',
+                 'usr/lib/systemd/system-generators/rp1-gpclk-dkms-detect',
+                 'usr/lib/systemd/system/rp1-gpclk-dkms-detect.service',
                  'usr/lib/systemd/system/rp1-gpclk-route-manager.socket',
                  'usr/lib/systemd/system/rp1-gpclk-route-manager@.service'):
         path = root/name
         if present(path) and path not in owned:
             raise ValueError('foreign package payload preserved: '+str(path))
     return owned
+
+
+def cache_architectures():
+    # Native DKMS labels the build tree with uname, even for an AArch64
+    # target built by a 32-bit userspace. Keep the accepted set host-specific.
+    native = os.uname().machine
+    if native in ('armv6l', 'armv7l', 'armv8l'):
+        return ('aarch64', native)
+    return ('aarch64',)
 
 
 def registration_ownership(root, owned):
@@ -204,7 +340,7 @@ def registration_ownership(root, owned):
             import os
             parts = Path(os.readlink(path)).parts
             if (path.lstat().st_uid == OWNER_UID and len(parts) == 3 and parts[0] == current and KERNEL.fullmatch(parts[1]) and
-                    parts[2] == 'aarch64' and path.name == 'kernel-'+parts[1]+'-'+parts[2]):
+                    parts[2] in cache_architectures() and path.name == 'kernel-'+parts[1]+'-'+parts[2]):
                 continue
             raise ValueError('foreign DKMS kernel link preserved')
         if path.name != current or path.is_symlink() or not path.is_dir():
@@ -215,11 +351,11 @@ def registration_ownership(root, owned):
         # Executable source must remain the package's exact registered source.
         if source/'dkms.conf' not in owned:
             raise ValueError('DKMS source has no package ownership')
-        cache_ownership(path, source)
+        cache_ownership(path, source, root)
 
 
-def cache_ownership(version, source):
-    """Bound the reviewed DKMS 3.2 cache shape before native recursive removal."""
+def cache_ownership(version, source, root):
+    """Bound the reviewed DKMS cache shapes before native recursive removal."""
     def directory(path):
         info = path.stat()
         if path.is_symlink() or not stat.S_ISDIR(info.st_mode) or info.st_uid != OWNER_UID or info.st_mode & 0o022:
@@ -262,7 +398,8 @@ def cache_ownership(version, source):
         if not KERNEL.fullmatch(child.name):
             raise ValueError('foreign DKMS cache entry preserved: '+str(child))
         for arch in child.iterdir():
-            if arch.name != 'aarch64' and not re.fullmatch(r'\.tmp_aarch64_[A-Za-z0-9]{6}', arch.name):
+            if arch.name not in cache_architectures() and not any(
+                    re.fullmatch(r'\.tmp_'+label+r'_[A-Za-z0-9]{6}', arch.name) for label in cache_architectures()):
                 raise ValueError('foreign DKMS architecture cache preserved')
             directory(arch)
             for section in arch.iterdir():
@@ -270,6 +407,25 @@ def cache_ownership(version, source):
                     raise ValueError('foreign DKMS cache section preserved')
                 directory(section)
                 for item in section.iterdir():
+                    if section.name == 'log' and item.name == '.config' and arch.name in cache_architectures():
+                        headers = root/'usr/src'/('linux-headers-'+child.name)
+                        build = root/'lib/modules'/child.name/'build'
+                        if (not build.is_symlink() or build.lstat().st_uid != OWNER_UID or
+                                build.resolve(strict=True) != headers or item.lstat().st_nlink != 1):
+                            raise ValueError('unattributable kernel configuration cache: '+str(item))
+                        reference = headers/'.config'
+                        lib = root/'lib'
+                        if lib.is_symlink() and (lib.lstat().st_uid != OWNER_UID or lib.resolve(strict=True) != root/'usr/lib'):
+                            raise ValueError('unexpected module root alias')
+                        for start in (headers, lib.resolve(strict=True)/'modules'/child.name):
+                            for parent in (start, *start.parents):
+                                directory(parent)
+                                if parent == root:
+                                    break
+                        if (regular(headers/'include/config/kernel.release').decode().strip() != child.name or
+                                reference.lstat().st_nlink != 1 or regular(item) != regular(reference)):
+                            raise ValueError('changed kernel configuration cache: '+str(item))
+                        continue
                     allowed = (item.name == 'make.log' if section.name == 'log' else
                         item.name == 'Module.symvers' or re.fullmatch(
                             r'(?:rp1_gpclk_dkms|rp1_route_controller)\.ko(?:\.(?:gz|xz|zst))?', item.name))
@@ -438,7 +594,7 @@ def kernel_configuration(kernel):
     return regular(config.resolve()).decode()
 
 
-def check(root=Path('/'), operation='configure'):
+def check(root=Path('/'), operation='configure', *, target='eligible'):
     if operation not in ('unpack', 'configure', 'remove'):
         raise ValueError('unknown package operation')
     owned = payload_ownership(root, complete=operation == 'configure')
@@ -483,6 +639,10 @@ def check(root=Path('/'), operation='configure'):
                                         regular(config).decode(), re.M):
             raise ValueError('configured or included route state requires administrator review')
     module_ownership(root)
+    if target in ('inactive', 'deferred'):
+        if present(root/'var/lib/dkms'/PACKAGE) or any((root/'lib/modules').rglob('rp1_gpclk_dkms.ko*')) or any((root/'lib/modules').rglob('rp1_route_controller.ko*')):
+            raise ValueError('existing RP1 registration requires owning removal')
+        return mode
     values = framework(root)
     # Overrides also replace removal hooks: check them before native prerm.
     if any((root/'etc/dkms').glob('rp1-gpclk-dkms*.conf')):
@@ -572,21 +732,65 @@ def incoming_package(path):
     return value
 
 
+def build_prerequisites(kernel):
+    from shutil import which
+    headers = kernel/'build'
+    if (kernel.is_symlink() or not KERNEL.fullmatch(kernel.name) or
+            (headers/'include/config/kernel.release').read_text().strip() != kernel.name or
+            not (headers/'Makefile').is_file() or not (headers/'include/generated/autoconf.h').is_file() or
+            not re.search(r'^CONFIG_ARM64=y$', kernel_configuration(kernel), re.M)):
+        raise ValueError('kernel ABI or prepared ARM64 headers differ: '+kernel.name)
+    if not all(which(name) for name in ('make', 'aarch64-linux-gnu-gcc', 'dtc')):
+        raise ValueError('eligible kernel needs make, AArch64 GCC and dtc')
+    compiler = subprocess.run(['aarch64-linux-gnu-gcc', '-dumpmachine'], capture_output=True, text=True, timeout=10)
+    if compiler.returncode or compiler.stdout.strip() != 'aarch64-linux-gnu':
+        raise ValueError('compiler does not target the installed AArch64 kernel')
+
+
 if __name__ == '__main__':
     try:
         import argparse
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument('operation', choices=('configure', 'remove', 'unpack', 'installed'))
+        parser.add_argument('operation', choices=('configure', 'remove', 'unpack', 'installed', 'policy', 'defer', 'clear', 'build'))
         parser.add_argument('--package', type=Path)
+        parser.add_argument('--kernel')
+        parser.add_argument('--print-target', action='store_true')
         args = parser.parse_args()
+        if args.print_target and args.operation not in ('configure', 'remove'):
+            raise ValueError('target output requires configure or remove')
+        if bool(args.kernel) != (args.operation == 'build'):
+            raise ValueError('--kernel requires the package build operation')
         if args.operation == 'unpack' and INCOMING is None:
             if args.package is None:
                 raise ValueError('unpack preflight requires --package VERIFIED_CANDIDATE.deb')
             INCOMING = incoming_package(args.package)
         elif args.package is not None:
             raise ValueError('--package applies only to external unpack preflight')
-        mode = check(operation='configure' if args.operation == 'installed' else args.operation)
-        if args.operation == 'installed':
+        target = policy(Path('/'), regular)
+        if args.operation == 'build':
+            if target != 'eligible' or not KERNEL.fullmatch(args.kernel):
+                raise ValueError('target or kernel is ineligible for provider build')
+            build_prerequisites(Path('/lib/modules')/args.kernel)
+            raise SystemExit(0)
+        if args.operation in ('defer', 'clear'):
+            if args.operation == 'defer' and target != 'deferred':
+                raise ValueError('deferred detection requires an offline target')
+            marker(Path('/'), args.operation)
+            raise SystemExit(0)
+        if args.operation == 'policy':
+            print(target)
+            raise SystemExit(0)
+        mode = check(operation='configure' if args.operation == 'installed' else args.operation, target=target)
+        if args.operation in ('configure','installed','unpack') and target == 'eligible':
+            kernels = [k for k in Path('/lib/modules').iterdir() if KERNEL.fullmatch(k.name)]
+            if not kernels:
+                raise ValueError('eligible target requires a supported installed kernel and matching headers')
+            for kernel in kernels:
+                build_prerequisites(kernel)
+        if args.print_target:
+            print(target)
+            raise SystemExit(0)
+        if args.operation == 'installed' and target == 'eligible':
             for kernel in (Path('/lib/modules')).glob('*'):
                 if not KERNEL.fullmatch(kernel.name):
                     continue
@@ -597,7 +801,7 @@ if __name__ == '__main__':
                           'operation': args.operation, 'status': 'permitted',
                           'routeSelected': False, 'executionAuthorized': False,
                           **({'transition': mode} if mode else {})}))
-    except (OSError, ValueError, EOFError) as error:
+    except (OSError, ValueError, EOFError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
         print(json.dumps({'contract': 'rp1-gpclk-package-preflight-v1',
                           'operation': sys.argv[1] if len(sys.argv) > 1 else None,
                           'status': 'refused', 'error': str(error)[:4096],

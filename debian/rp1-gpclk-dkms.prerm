@@ -14,13 +14,18 @@ fi
 # Runtime recovery, module unloading and route removal precede package removal.
 case "${1:-}" in
 remove|upgrade|deconfigure)
-    python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py remove
+    target=$(python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py remove --print-target)
+    if [ "$target" != eligible ]; then
+        if [ "$1" = remove ]; then python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py clear; fi
+        exit 0
+    fi
     ;;
 esac
 #DEBHELPER#
 case "${1:-}" in
 remove|upgrade|deconfigure)
     python3 -I /usr/libexec/rp1-gpclk-dkms/package_indices.py remove
+    if [ "$1" = remove ]; then python3 -I /usr/libexec/rp1-gpclk-dkms/package_preflight.py clear; fi
     ;;
 esac
 exit 0

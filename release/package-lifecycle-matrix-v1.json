@@ -1278,6 +1278,15 @@
       ]
     }
   ],
+  "targetQualification": {
+    "userspace": ["bookworm/armhf", "bookworm/arm64", "trixie/armhf", "trixie/arm64"],
+    "entrypoint": "tests/package_target_linux.sh",
+    "policies": ["eligible", "inactive", "disabled", "unsupported"],
+    "required": ["offline configure", "target detection", "repeated detection", "same-version reinstall", "stock kernel and header addition", "remove", "purge"],
+    "automaticInactivity": {"userspace": "bookworm/armhf", "boards": ["Pi 5", "CM5"]},
+    "eligibleModules": ["rp1_gpclk_dkms", "rp1_route_controller"],
+    "inactiveEffects": "No provider registration, build, module load or overlay activation at any transition."
+  },
   "limitations": [
     "Read-only transition checks must precede dpkg/apt: the outgoing prerm runs before the incoming preinst.",
     "Command failures and header signing/compression variants are controlled fixtures; package operations and DKMS commands are real.",
